@@ -10,9 +10,9 @@
 
 | 项 | 默认值 | 说明 |
 |----|--------|------|
-| 地址 | `http://localhost:3000` | 端口由 `.env` 的 `GRAFANA_PORT` 控制 |
+| 地址 | `http://127.0.0.1:3000` | 由 `.env` 的 `GRAFANA_BIND_HOST` 与 `GRAFANA_PORT` 控制（生产建议仅内网或加反代认证） |
 | 账号 | `motor` | `.env` 的 `GF_SECURITY_ADMIN_USER` |
-| 密码 | `motor` | `.env` 的 `GF_SECURITY_ADMIN_PASSWORD` |
+| 密码 | 无固定默认（必填） | `.env` 的 `GF_SECURITY_ADMIN_PASSWORD`（首次 `launch.sh` 会自动生成随机口令，建议首次登录后修改） |
 
 登录后进入 **Dashboards** 即可看到下文的三个内置看板。
 

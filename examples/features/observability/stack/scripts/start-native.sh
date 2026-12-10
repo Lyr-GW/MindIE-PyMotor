@@ -87,7 +87,8 @@ OTEL_HTTP_PORT="${OTEL_HTTP_PORT:-4318}"
 TEMPO_OTLP_GRPC_PORT="${TEMPO_OTLP_GRPC_PORT:-14317}"
 TEMPO_OTLP_HTTP_PORT="${TEMPO_OTLP_HTTP_PORT:-14318}"
 GF_SECURITY_ADMIN_USER="${GF_SECURITY_ADMIN_USER:-motor}"
-GF_SECURITY_ADMIN_PASSWORD="${GF_SECURITY_ADMIN_PASSWORD:-motor}"
+: "${GF_SECURITY_ADMIN_PASSWORD:?GF_SECURITY_ADMIN_PASSWORD must be set (see .env.example or run launch.sh)}"
+GRAFANA_BIND_HOST="${GRAFANA_BIND_HOST:-127.0.0.1}"
 PROMETHEUS_VERSION="${PROMETHEUS_VERSION:-v2.55.1}"
 TEMPO_VERSION="${TEMPO_VERSION:-2.6.1}"
 OTEL_COLLECTOR_VERSION="${OTEL_COLLECTOR_VERSION:-0.115.1}"
@@ -343,6 +344,7 @@ start_component "grafana" \
   GF_SECURITY_ADMIN_PASSWORD="${GF_SECURITY_ADMIN_PASSWORD}" \
   GF_USERS_ALLOW_SIGN_UP="false" \
   GF_LOG_LEVEL="warn" \
+  GF_SERVER_HTTP_ADDR="${GRAFANA_BIND_HOST}" \
   GF_SERVER_HTTP_PORT="${GRAFANA_PORT}" \
   GF_PATHS_PROVISIONING="${GRAFANA_PROVISIONING_DIR}" \
   GF_PATHS_DATA="${DATA_DIR}/grafana" \
@@ -353,7 +355,7 @@ cat <<EOF
 ================================================================
 Motor observability stack is running in native mode.
 
-  Grafana       http://localhost:${GRAFANA_PORT}   (user: ${GF_SECURITY_ADMIN_USER} / pass: ${GF_SECURITY_ADMIN_PASSWORD})
+  Grafana       http://${GRAFANA_BIND_HOST}:${GRAFANA_PORT}   (user: ${GF_SECURITY_ADMIN_USER}, password from .env / GF_SECURITY_ADMIN_PASSWORD)
   Prometheus    http://localhost:${PROMETHEUS_PORT}
   Tempo         http://localhost:${TEMPO_QUERY_PORT}
   OTel OTLP     localhost:${OTEL_GRPC_PORT} (gRPC) / ${OTEL_HTTP_PORT} (HTTP)

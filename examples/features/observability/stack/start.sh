@@ -267,7 +267,7 @@ cat <<EOF
 ================================================================
 Motor observability stack is up.
 
-  Grafana       http://localhost:${GRAFANA_PORT}   (user: motor / pass: motor)
+  Grafana       http://${GRAFANA_BIND_HOST:-127.0.0.1}:${GRAFANA_PORT}   (user: ${GF_SECURITY_ADMIN_USER:-motor}, password from .env / GF_SECURITY_ADMIN_PASSWORD)
   Prometheus    http://localhost:${PROMETHEUS_PORT}
   Tempo         http://localhost:${TEMPO_QUERY_PORT:-3200}
   Loki          http://localhost:${LOKI_PORT}  (image: ${LOKI_IMAGE})

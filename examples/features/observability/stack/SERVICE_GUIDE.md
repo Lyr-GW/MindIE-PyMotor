@@ -44,8 +44,9 @@ cp -n .env.example .env   # launch.sh 在无 .env 时也会自动从 .env.exampl
 | `REGISTRY_PREFIX` | 镜像前缀，与内网 Harbor 一致；留空则从 Docker Hub 拉取 |
 | `GRAFANA_VERSION` / `PROMETHEUS_VERSION` / `TEMPO_VERSION` / `OTEL_COLLECTOR_VERSION` / `LOKI_VERSION` | 各组件镜像版本 |
 | `OBS_STACK_MODE` | 栈模式，默认 `minimal`；也可在命令行用 `--minimal` / `--full` 覆盖 |
-| `GF_SECURITY_ADMIN_USER` / `GF_SECURITY_ADMIN_PASSWORD` | Grafana 管理员账号 / 密码（默认 `motor` / `motor`） |
-| `GRAFANA_PORT` / `PROMETHEUS_PORT` / `TEMPO_QUERY_PORT` / `OTEL_GRPC_PORT` / `OTEL_HTTP_PORT` / `LOKI_PORT` | 主机侧服务端口 |
+| `GF_SECURITY_ADMIN_USER` / `GF_SECURITY_ADMIN_PASSWORD` | Grafana 管理员账号 / 密码（账号默认 `motor`；密码必填，首次由 `launch.sh` 生成 `.env` 时自动填充随机口令，建议首次登录后修改） |
+| `GRAFANA_BIND_HOST` / `GRAFANA_PORT` | Grafana 宿主监听地址与端口（默认 `127.0.0.1:3000`；生产环境请仅限内网或加反代认证） |
+| `PROMETHEUS_PORT` / `TEMPO_QUERY_PORT` / `OTEL_GRPC_PORT` / `OTEL_HTTP_PORT` / `LOKI_PORT` | 主机侧服务端口 |
 | `MOTOR_PORT_FORWARD_BASE` | Docker 需要 PodIP 桥接转发时使用的起始主机端口（默认 `19000`） |
 | `PROXY_SH` | **可选**。Native runtime 从 GitHub / Grafana CDN 下载二进制时使用的代理配置文件路径；留空则不加载（见 [§2.4 代理配置](#24-代理配置)） |
 
@@ -398,9 +399,9 @@ RBG 默认组件模板的 Pod 名包含 `engine`，也能被发现。此时通�
 ### 4.1 健康检查
 
 ```bash
-curl -s http://localhost:9090/-/healthy                       # Prometheus
-curl -s -u motor:motor http://localhost:3000/api/health       # Grafana
-curl -s http://localhost:3200/ready                           # Tempo
+curl -s http://localhost:9090/-/healthy                                      # Prometheus
+curl -s -u "motor:<GF_SECURITY_ADMIN_PASSWORD>" http://localhost:3000/api/health  # Grafana
+curl -s http://localhost:3200/ready                                          # Tempo
 curl -s http://localhost:9090/api/v1/targets                  # 抓取目标
 curl -sG http://localhost:9090/api/v1/query \
   --data-urlencode 'query=count(up{motor_component=~"coordinator|engine"})'
@@ -408,7 +409,7 @@ curl -sG http://localhost:9090/api/v1/query \
 
 ### 4.2 Grafana
 
-- 访问地址：`http://localhost:3000`（默认账号 `motor` / `motor`）。
+- 访问地址：`http://127.0.0.1:3000`（账号 `motor`，密码见 `.env` 的 `GF_SECURITY_ADMIN_PASSWORD`，建议首次登录后修改；生产环境请仅限内网或配置反代认证）。
 - 看板变量因看板而异（`cluster` / `source` / `role` / `pd_role` 等），按各看板顶部变量栏选择；不要套用到所有看板。
 - Prometheus Targets 中 `motor-coordinator`、`motor-engine` 应为 **UP**。
 - 页面布局与看板指标扩展详见 [GRAFANA_GUIDE.md](GRAFANA_GUIDE.md)。

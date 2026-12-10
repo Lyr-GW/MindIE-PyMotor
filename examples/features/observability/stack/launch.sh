@@ -110,7 +110,17 @@ done
 
 if [[ ! -f .env && -f .env.example ]]; then
   cp .env.example .env
-  echo "[launch] created .env from .env.example"
+  generated_pw="$(python3 -c 'import secrets, string; alphabet = string.ascii_letters + string.digits; print("".join(secrets.choice(alphabet) for _ in range(20)))')"
+  python3 -c '
+from pathlib import Path
+import sys
+p = Path(".env")
+pw = sys.argv[1]
+lines = p.read_text(encoding="utf-8").splitlines()
+out = [f"GF_SECURITY_ADMIN_PASSWORD={pw}" if line.startswith("GF_SECURITY_ADMIN_PASSWORD=") else line for line in lines]
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+' "${generated_pw}"
+  echo "[launch] created .env from .env.example with a random GF_SECURITY_ADMIN_PASSWORD (please change after first login)."
 fi
 
 DISCOVERY_RUNTIME="docker"

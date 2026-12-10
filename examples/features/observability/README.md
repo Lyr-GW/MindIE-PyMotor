@@ -196,7 +196,7 @@ cd examples/features/observability/stack
 
 ```bash
 curl -s http://localhost:9090/-/healthy
-curl -s -u motor:motor http://localhost:3000/api/health
+curl -s -u "motor:<GF_SECURITY_ADMIN_PASSWORD>" http://localhost:3000/api/health
 curl -s http://localhost:3200/ready
 ```
 
@@ -206,7 +206,7 @@ curl -s http://localhost:3200/ready
 $ curl -s http://localhost:9090/-/healthy
 Prometheus Server is Healthy.
 
-$ curl -s -u motor:motor http://localhost:3000/api/health
+$ curl -s -u "motor:<GF_SECURITY_ADMIN_PASSWORD>" http://localhost:3000/api/health
 {"commit":"<commit>","database":"ok","version":"<grafana-version>"}
 
 $ curl -s http://localhost:3200/ready
@@ -251,7 +251,7 @@ Coordinator 含多个指标视图，Engine 数量取决于发现到的实例数�
 
 ### 3.3 Grafana 看板
 
-- 访问 <http://localhost:3000>，默认账号 `motor` / `motor`。
+- 访问 <http://127.0.0.1:3000>，账号 `motor`，密码见 `.env` 中的 `GF_SECURITY_ADMIN_PASSWORD`（首次由 `launch.sh` 自动生成，建议首次登录后修改；生产环境请仅限内网访问或通过带认证的反向代理暴露）。
 - 看板变量因看板而异：`cluster`（指标总览、引擎性能剖析）、`source`（KV 缓存、引擎性能剖析）、
   `role` / `pd_role` / `instance_id` 等；按各看板顶部变量栏选择，不要套用到所有看板。
 - 内置看板：`motor-all-metrics`（指标总览）、`motor-kv-cache`（KV 缓存）、

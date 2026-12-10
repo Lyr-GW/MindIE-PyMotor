@@ -84,7 +84,7 @@ curl -s "http://127.0.0.1:1027/metrics?type=node" | head
    MOTOR_NAMESPACE=<namespace> ./launch.sh --minimal
    ```
 
-3. **访问 Grafana**：<http://localhost:3000>（默认账号 `motor` / `motor`）；
+3. **访问 Grafana**：<http://127.0.0.1:3000>（账号 `motor`，密码见 `stack/.env` 的 `GF_SECURITY_ADMIN_PASSWORD`；首次由 `launch.sh` 自动生成随机口令，建议首次登录后修改，生产环境请仅限内网或配置反向代理认证）；
 4. **停止**：`./stop.sh`（切换 namespace 时先停止再重新拉起，避免复用旧的发现结果）。
 
 不使用一键栈时，只需保证：Coordinator Obs 端口（默认 `1027`）网络可达，且 Prometheus 能访问该端口。
