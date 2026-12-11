@@ -65,7 +65,15 @@
             {
               "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_producer",
-              "kv_port": "30100"
+              "kv_port": "30100",
+              "kv_connector_extra_config": {
+                "prefill": {
+                  "pcp_size": 8
+                },
+                "decode": {
+                  "pcp_size": 1
+                }
+              }
             },
             {
               "kv_connector": "AscendStoreConnector",
@@ -140,7 +148,15 @@
             {
               "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_consumer",
-              "kv_port": "30800"
+              "kv_port": "30800",
+              "kv_connector_extra_config": {
+                "prefill": {
+                  "pcp_size": 8
+                },
+                "decode": {
+                  "pcp_size": 1
+                }
+              }
             },
             {
               "kv_connector": "AscendStoreConnector",
