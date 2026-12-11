@@ -61,3 +61,19 @@ def test_glm53_a5_layerwise_example_selects_trigger_for_both_roles() -> None:
     assert prefill_store["use_layerwise"] is True
     assert prefill_store["layerwise_prefetch_layers"] == 4
     assert decode_store["use_layerwise"] is False
+
+
+@pytest.mark.parametrize(("model", "hardware"), [("glm_5.2", "A3"), ("glm_5.2", "A5"), ("glm_5.3", "A3")])
+def test_glm_layerwise_examples_explicitly_select_trigger(model: str, hardware: str) -> None:
+    """Keep P/D dispatch consistent with the Mooncake layerwise transport."""
+    config_path = (
+        Path(__file__).resolve().parents[2] / "model_configs/vllm/models" / model / hardware / "user_config.json"
+    )
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for role in ("prefill", "decode"):
+        engine = config[f"motor_engine_{role}_config"]
+        assert engine["dispatch_profile"] == "trigger"
+        connectors = engine["engine_config"]["kv_transfer_config"]["kv_connector_extra_config"]["connectors"]
+        assert connectors[0]["kv_connector"] == "MooncakeConnectorV2"
+        assert connectors[0]["kv_connector_extra_config"]["use_layerwise"] is True
+        assert "concurrent_engine_sync" in NodeManagerConfig._infer_dispatch_capabilities(engine)

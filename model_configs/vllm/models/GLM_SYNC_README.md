@@ -8,4 +8,4 @@ GLM-5.1 A3/950、GLM-5.2、GLM-5.3 和 GLM-5.3-Flash 典配参照 [vLLM Ascend v
 - PCP 大于 1 的 Mooncake V2 示例在 P、D 两侧显式设置 `prefill.pcp_size` 和 `decode.pcp_size`，因为本分支的 Motor 尚不会自动注入这些传输元数据。修改 P/D 并行拓扑时，必须同步修改两侧的这两个值；待自动注入修复合入后可依据实现重新核对。
 - 这些配置尚未在目标硬件上验证；GLM-5.2、GLM-5.3 和 Flash 使用的池化连接器需在目标环境安装并配置对应 MemCache 服务。
 
-- GLM-5.3 950 池化 PD 两端显式选择 `dispatch_profile: trigger`，Mooncake 两端逐层传输；AscendStore 仅 Prefill 开启逐层预取（4 层），Decode 不启用逐层池化。端口由 Motor 运行时配置。该设置适用于支持 `dispatch_profile` 的 Motor 版本，无法替代现场推理验证。
+- GLM-5.2/5.3 A3 与 950 池化 PD 两端显式选择 `dispatch_profile: trigger`，Mooncake 两端逐层传输；AscendStore 仅 Prefill 开启逐层池化，Decode 不启用逐层池化。A3 的 Prefill 预取 3 层，GLM-5.3 950 预取 4 层。端口由 Motor 运行时配置。该设置适用于支持 `dispatch_profile` 的 Motor 版本，无法替代现场推理验证。
