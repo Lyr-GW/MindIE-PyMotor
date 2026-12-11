@@ -69,7 +69,11 @@
                 "use_ascend_direct": true,
                 "use_layerwise": true,
                 "prefill": {
-                  "pp_layer_partition": "41,37"
+                  "pp_layer_partition": "41,37",
+                  "pcp_size": 16
+                },
+                "decode": {
+                  "pcp_size": 1
                 }
               }
             },
@@ -144,7 +148,11 @@
                 "use_ascend_direct": true,
                 "use_layerwise": true,
                 "prefill": {
-                  "pp_layer_partition": "41,37"
+                  "pp_layer_partition": "41,37",
+                  "pcp_size": 16
+                },
+                "decode": {
+                  "pcp_size": 1
                 }
               }
             },
