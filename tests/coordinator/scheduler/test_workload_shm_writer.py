@@ -267,7 +267,7 @@ async def test_writer_snapshot_and_heartbeat(native_lib):
         writer.write_snapshot()
         writer.write_heartbeat()
         header = writer.native.read_header()
-        assert header["schema_version"] == SCHEMA_VERSION == 5
+        assert header["schema_version"] == SCHEMA_VERSION == 7
         assert header["sequence"] % 2 == 0
         assert header["heartbeat"] == 1
         reader.attach()
@@ -301,7 +301,7 @@ async def test_writer_set_blocked(native_lib):
         writer.write_snapshot()
         assert writer.set_blocked(3, True) >= 1
         meta = writer.native.load_entry(0)
-        status, actual = writer.native.cas_add(3, 30, int(meta["generation"]), 0.0, 1.0)
+        status, actual = writer.native.cas_add(3, 30, int(meta["slot_tag"]), 0.0, 1.0, slot=0)
         assert status == STATUS_BLOCKED
         assert actual == 0.0
     finally:
@@ -320,7 +320,7 @@ async def test_writer_snapshot_preserves_cas_tokens(native_lib):
     try:
         writer.write_snapshot()
         meta = writer.native.load_entry(0)
-        status, actual = writer.native.cas_add(1, 10, int(meta["generation"]), 0.0, 10.0)
+        status, actual = writer.native.cas_add(1, 10, int(meta["slot_tag"]), 0.0, 10.0, slot=0)
         assert status == STATUS_OK
         assert actual == 10.0
         await im.refresh_instances(EventType.ADD, [_make_real_instance(2, 20, 0.0)])
@@ -351,19 +351,19 @@ async def test_read_endpoint_workload_returns_cas_updated_tokens_and_request_cou
 
         # 模拟 Infer Worker 分配请求：cas_add 应同时 +token、+request_count、+total_requests。
         meta = writer.native.load_entry(0)
-        status, actual = writer.native.cas_add(1, 10, int(meta["generation"]), 0.0, 25.0)
+        status, actual = writer.native.cas_add(1, 10, int(meta["slot_tag"]), 0.0, 25.0, slot=0)
         assert status == STATUS_OK
         assert actual == 25.0
         assert writer.read_endpoint_workload() == {(1, 10): (25.0, 1, 1)}
 
         # 再分配一次：请求数 +1，累计 +1。
         meta = writer.native.load_entry(0)
-        status, _ = writer.native.cas_add(1, 10, int(meta["generation"]), 25.0, 5.0)
+        status, _ = writer.native.cas_add(1, 10, int(meta["slot_tag"]), 25.0, 5.0, slot=0)
         assert status == STATUS_OK
         assert writer.read_endpoint_workload() == {(1, 10): (30.0, 2, 2)}
 
         # 释放一次：token 减、在途请求数减（不下溢），累计请求数保持只增不减。
-        writer.native.cas_sub_floor0(1, 10, int(meta["generation"]), 10.0)
+        writer.native.cas_sub_floor0(1, 10, int(meta["slot_tag"]), 10.0, slot=0)
         assert writer.read_endpoint_workload() == {(1, 10): (20.0, 1, 2)}
     finally:
         writer.release()
@@ -381,7 +381,7 @@ async def test_read_endpoint_workload_total_requests_survives_snapshot_refresh(n
     try:
         writer.write_snapshot()
         meta = writer.native.load_entry(0)
-        status, _ = writer.native.cas_add(1, 10, int(meta["generation"]), 0.0, 5.0)
+        status, _ = writer.native.cas_add(1, 10, int(meta["slot_tag"]), 0.0, 5.0, slot=0)
         assert status == STATUS_OK
         assert writer.read_endpoint_workload() == {(1, 10): (5.0, 1, 1)}
 

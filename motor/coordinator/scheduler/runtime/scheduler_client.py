@@ -47,6 +47,7 @@ from motor.coordinator.domain.cache_declaration import (
     create_cache_declaration_table_from_env,
 )
 from motor.coordinator.domain.request_workload import calculate_request_workload, get_request_token_length
+from motor.coordinator.domain.scheduling import AllocatedWorkload, AllocationTicket
 from motor.coordinator.domain.scheduling_pin import (
     resolve_pinned_instance,
     select_endpoint_for_instance,
@@ -1132,7 +1133,7 @@ class AsyncSchedulerClient:
         self._dp_stats.emit_window(self._snapshot_dp_stats())
 
     def _snapshot_dp_stats(self) -> list[tuple[int, int, float]]:
-        """Read current per-DP ``active_tokens`` from schema-4 SHM."""
+        """Read current per-DP ``active_tokens`` from schema-7 SHM."""
         reader = self._workload_reader
         native = getattr(reader, "native", None) if reader is not None else None
         if native is None:
@@ -1630,10 +1631,12 @@ class AsyncSchedulerClient:
             instances, req_info, role, required_engine_type, required_dispatch_capability
         )
         # IPC snapshots omit blocked/stale slots and retry exclusions. The
-        # native policies apply their own endpoint scoring and CAS revalidation.
+        # native policies apply their own endpoint scoring and commit revalidation.
         snapshots = []
         pairs = {}
-        generations = {}
+        reader = self._workload_reader
+        mapping = reader.native
+        slot_refs = {}
         for instance in instances:
             if self.is_instance_blocked(instance.id):
                 continue
@@ -1644,7 +1647,7 @@ class AsyncSchedulerClient:
                     continue
                 identity = CandidateId(*pair)
                 pairs[identity] = (instance, endpoint)
-                generations[identity] = int(meta["generation"])
+                slot_refs[identity] = (meta["slot"], meta["slot_tag"])
                 snapshots.append(
                     CandidateSnapshot(
                         id=identity,
@@ -1679,9 +1682,13 @@ class AsyncSchedulerClient:
         ranked = await runner.rank(selection)
         if not ranked:
             return None
+        # A recreated mapping may reuse both the slot number and the tag.
+        if self._workload_reader is not reader or reader.native is not mapping:
+            runner.record_fallback("membership_changed")
+            return None
         instance, endpoint = pairs[ranked[0].id]
         meta = self._workload_reader.entry_meta(instance.id, endpoint.id)
-        if meta is None or int(meta["generation"]) != generations[ranked[0].id]:
+        if meta is None or (meta["slot"], meta["slot_tag"]) != slot_refs[ranked[0].id]:
             runner.record_fallback("membership_changed")
             return None
         expected = next(item.active_tokens for item in snapshots if item.id == ranked[0].id)
@@ -1717,19 +1724,21 @@ class AsyncSchedulerClient:
         try:
             snapshots: list[CandidateSnapshot] = []
             pairs: dict[CandidateId, tuple[Instance, Endpoint]] = {}
-            generations: dict[CandidateId, int] = {}
+            reader = self._workload_reader
+            mapping = reader.native if reader is not None else None
+            slot_refs: dict[CandidateId, tuple[int, int]] = {}
             expected_tokens: dict[CandidateId, float] = {}
             for instance in instances:
                 if instance.id not in eligible_instance_ids or self.is_instance_blocked(instance.id):
                     continue
                 for endpoint in instance.get_all_endpoints():
                     pair = (instance.id, endpoint.id)
-                    meta = self._workload_reader.entry_meta(*pair)
+                    meta = reader.entry_meta(*pair) if reader is not None else None
                     if pair in excluded or meta is None or int(meta.get("flags", 0)) & FLAG_BLOCKED:
                         continue
                     identity = CandidateId(*pair)
                     pairs[identity] = (instance, endpoint)
-                    generations[identity] = int(meta["generation"])
+                    slot_refs[identity] = (meta["slot"], meta["slot_tag"])
                     endpoint_tokens = float(endpoint.workload.active_tokens)
                     expected_tokens[identity] = endpoint_tokens
                     snapshots.append(
@@ -1796,10 +1805,17 @@ class AsyncSchedulerClient:
             if decision.ranked:
                 first = decision.ranked[0]
                 selected = pairs.get(first.id)
+                # A recreated mapping may reuse both the slot number and the tag.
+                mapping_changed = self._workload_reader is not reader or reader is None or reader.native is not mapping
                 meta = None
-                if selected is not None:
+                if not mapping_changed and selected is not None:
                     meta = self._workload_reader.entry_meta(selected[0].id, selected[1].id)
-                if selected is None or meta is None or int(meta["generation"]) != generations[first.id]:
+                if (
+                    mapping_changed
+                    or selected is None
+                    or meta is None
+                    or (meta["slot"], meta["slot_tag"]) != slot_refs[first.id]
+                ):
                     runner.record_fallback("membership_changed")
                     decision = replace(decision, ranked=None)
                 else:
@@ -1838,12 +1854,13 @@ class AsyncSchedulerClient:
         _skip_affinity_resolution: bool = False,
         _allow_affinity_pin_fallback: bool = True,
     ) -> tuple[Instance, Endpoint, Workload] | None:
-        """Select locally, then CAS-commit on schema-4 SHM (no ALLOCATE_ONLY ZMQ)."""
+        """Select locally, then conditionally commit on schema-7 SHM (no ALLOCATE_ONLY ZMQ)."""
         from motor.coordinator.scheduler.runtime.workload_shm.layout import FLAG_BLOCKED
         from motor.coordinator.scheduler.runtime.workload_shm.native import (
             STATUS_BLOCKED,
             STATUS_CHANGED,
             STATUS_OK,
+            STATUS_OVERFLOW,
             STATUS_SLOT_INVALID,
         )
 
@@ -2323,16 +2340,16 @@ class AsyncSchedulerClient:
         }
         proposed = (proposed_instance.id, proposed_endpoint.id)
         excluded: set[tuple[int, int]] = set()
-        # Affinity-miss falls back to load_balance with top_k=1. Fast-path would then CAS the
+        # Affinity-miss falls back to load_balance with top_k=1. Fast-path would then commit the
         # worker's stale proposal using a live SHM expected, so concurrent cold prefills pile
-        # onto the same endpoint. Re-pick the current global min and CAS against the load that
+        # onto the same endpoint. Re-pick the current global min and check against the load that
         # decision saw; a concurrent add then CHANGED-retries onto the next emptiest pair.
         # Pinned allocate must keep the pinned pair, so it stays on the validate-only path.
         pinned_target = target_instance_id is not None and not plugin_active
         use_authoritative = (
             candidate_policy == CANDIDATE_POLICY_LOAD_BALANCE and target_instance_id is None and not pinned_target
         )
-        native = self._workload_reader.native
+        native = self._workload_reader.native if self._workload_reader else None
         if native is None:
             obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
             return None
@@ -2388,7 +2405,7 @@ class AsyncSchedulerClient:
                     )
             if plugin_active:
                 selected = plugin_choice[:3]
-                # Revalidate after the async plugin call. CAS below checks SHM generation/flags/load.
+                # Revalidate after the async plugin call. Commit below checks SHM generation/flags/load.
                 valid = select_valid_candidate(
                     self._arbitration_context(role),
                     (selected[0].id, selected[1].id),
@@ -2484,6 +2501,9 @@ class AsyncSchedulerClient:
             decision_expected = float(out_endpoint.workload.active_tokens if out_endpoint.workload is not None else 0.0)
             if plugin_active:
                 decision_expected = plugin_choice[3]
+            # A retry or plugin await may have reattached a different mapping.
+            if self._workload_reader is None or self._workload_reader.native is not native:
+                return None
             meta = self._workload_reader.entry_meta(out_instance.id, out_endpoint.id)
             if meta is None or int(meta.get("flags", 0)) & FLAG_BLOCKED:
                 excluded.add(pair)
@@ -2496,104 +2516,129 @@ class AsyncSchedulerClient:
                     return None
                 use_authoritative = True
                 continue
+            slot_tag = meta["slot_tag"]
+            slot = meta["slot"]
+            delta = float(committed.active_tokens)
             status, actual = native.cas_add(
                 out_instance.id,
                 out_endpoint.id,
-                int(meta["generation"]),
+                slot_tag,
                 decision_expected,
-                float(committed.active_tokens),
-                slot=meta.get("slot"),
+                delta,
+                slot=slot,
             )
             if status == STATUS_OK:
-                self._cache.patch_workload_from_shm(out_instance.id, out_endpoint.id, role, actual)
-                meta["active_tokens"] = actual
-                self._dp_stats.record(
-                    instance_id=out_instance.id,
-                    dp_rank=out_endpoint.id,
-                )
-                affinity_debug = getattr(req_info, "kv_affinity_debug", None)
-                matched_load = (
-                    affinity_debug.get((out_instance.id, out_endpoint.id))
-                    if (candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY and isinstance(affinity_debug, dict))
-                    else None
-                )
-                tier_hit = matched_load[3] if matched_load and len(matched_load) > 3 else None
-                # KV-affinity hit rate: matched prefix tokens / prompt token ids (kv_cache_affinity
-                # only; None for other policies or when token ids are unavailable).
-                matched = matched_load[0] if matched_load else None
-                token_ids = getattr(req_info, "token_ids", None)
-                hit_rate = (
-                    matched / len(token_ids)
-                    if (matched is not None and isinstance(token_ids, list) and token_ids)
-                    else None
-                )
-                hint_info = getattr(req_info, "agent_hint_info", None)
-                hint_priority = getattr(hint_info, "priority_control", None)
-                prio = getattr(hint_priority, "priority", None)
-                prio_reason = getattr(hint_priority, "reason", None)
-                logger.info(
-                    "scheduled role=%s req_id=%s input_tokens=%s instance=%s endpoint=%s policy=%s matched=%s "
-                    "npu(hbm)=%s cpu(dram)=%s disk=%s load=%s committed=%s score=%s fast_path=%s repicked=%s "
-                    "proposed=%s-%s hit_rate=%s prio=%s aff=%s reason=%s sp=%s plugin_attempt=%s",
-                    role_str,
-                    req_info.req_id,
-                    int(isl),
-                    out_instance.id,
-                    out_endpoint.id,
-                    candidate_policy,
-                    matched,
-                    tier_hit[0] if tier_hit else None,
-                    tier_hit[1] if tier_hit else None,
-                    tier_hit[2] if tier_hit else None,
-                    matched_load[1] if matched_load else None,
-                    committed.active_tokens,
-                    selected_score,
-                    plugin_active or not use_authoritative,
-                    pair != proposed,
-                    proposed_instance.id,
-                    proposed_endpoint.id,
-                    hit_rate,
-                    prio,
-                    affinity_outcome,
-                    prio_reason,
-                    getattr(getattr(hint_info, "strict_priority", None), "level", None),
-                    _attempt + 1 if plugin_active else None,
-                )
-                if self._session_affinity is not None and affinity_session_id and not request_finalizes_session:
-                    runtime = self._get_affinity_runtime()
-                    if runtime is not None:
-                        runtime.record_after_allocation(
-                            affinity_session_id,
-                            out_instance.id,
-                            getattr(role, "value", ""),
-                            epoch=affinity_epoch,
-                            endpoint_id=out_endpoint.id,
-                            expected_pin=affinity_expected_own,
-                        )
-                    # Retention is recorded on the same request that establishes the
-                    # binding — after the pin exists, so the promise can be written
-                    # onto the shared slot (design §2.1; review 194528478).
-                    self._record_cache_declaration(hint_info, affinity_session_id, getattr(role, "value", ""))
-                obs_collector.record_allocate(role, "ok", time.perf_counter() - t_alloc_start)
-                if role in (PDRole.ROLE_P, PDRole.ROLE_U):
-                    record_selection_kv_context(
-                        req_info,
-                        selected_instance_id=out_instance.id,
-                        selected_endpoint_id=out_endpoint.id,
-                        candidate_policy=candidate_policy,
+                # Once the ledger accepts the charge, local cache or telemetry failures
+                # must never cause a second allocation or discard the release ticket.
+                ticket = AllocationTicket(native.epoch, out_instance.id, out_endpoint.id, slot_tag, slot, delta)
+                receipt = AllocatedWorkload(active_tokens=delta, ticket=ticket)
+                try:
+                    self._cache.patch_workload_from_shm(out_instance.id, out_endpoint.id, role, actual)
+                    meta["active_tokens"] = actual
+                    self._dp_stats.record(
+                        instance_id=out_instance.id,
+                        dp_rank=out_endpoint.id,
                     )
-                return (out_instance, out_endpoint, committed)
+                    affinity_debug = getattr(req_info, "kv_affinity_debug", None)
+                    matched_load = (
+                        affinity_debug.get((out_instance.id, out_endpoint.id))
+                        if (candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY and isinstance(affinity_debug, dict))
+                        else None
+                    )
+                    tier_hit = matched_load[3] if matched_load and len(matched_load) > 3 else None
+                    # KV-affinity hit rate: matched prefix tokens / prompt token ids (kv_cache_affinity
+                    # only; None for other policies or when token ids are unavailable).
+                    matched = matched_load[0] if matched_load else None
+                    token_ids = getattr(req_info, "token_ids", None)
+                    hit_rate = (
+                        matched / len(token_ids)
+                        if (matched is not None and isinstance(token_ids, list) and token_ids)
+                        else None
+                    )
+                    hint_info = getattr(req_info, "agent_hint_info", None)
+                    hint_priority = getattr(hint_info, "priority_control", None)
+                    prio = getattr(hint_priority, "priority", None)
+                    prio_reason = getattr(hint_priority, "reason", None)
+                    logger.info(
+                        "scheduled role=%s req_id=%s input_tokens=%s instance=%s endpoint=%s policy=%s matched=%s "
+                        "npu(hbm)=%s cpu(dram)=%s disk=%s load=%s committed=%s score=%s fast_path=%s repicked=%s "
+                        "proposed=%s-%s hit_rate=%s prio=%s aff=%s reason=%s sp=%s plugin_attempt=%s",
+                        role_str,
+                        req_info.req_id,
+                        int(isl),
+                        out_instance.id,
+                        out_endpoint.id,
+                        candidate_policy,
+                        matched,
+                        tier_hit[0] if tier_hit else None,
+                        tier_hit[1] if tier_hit else None,
+                        tier_hit[2] if tier_hit else None,
+                        matched_load[1] if matched_load else None,
+                        committed.active_tokens,
+                        selected_score,
+                        plugin_active or not use_authoritative,
+                        pair != proposed,
+                        proposed_instance.id,
+                        proposed_endpoint.id,
+                        hit_rate,
+                        prio,
+                        affinity_outcome,
+                        prio_reason,
+                        getattr(getattr(hint_info, "strict_priority", None), "level", None),
+                        _attempt + 1 if plugin_active else None,
+                    )
+                    if self._session_affinity is not None and affinity_session_id and not request_finalizes_session:
+                        runtime = self._get_affinity_runtime()
+                        if runtime is not None:
+                            runtime.record_after_allocation(
+                                affinity_session_id,
+                                out_instance.id,
+                                getattr(role, "value", ""),
+                                epoch=affinity_epoch,
+                                endpoint_id=out_endpoint.id,
+                                expected_pin=affinity_expected_own,
+                            )
+                        # Retention is recorded on the same request that establishes the
+                        # binding — after the pin exists, so the promise can be written
+                        # onto the shared slot (design §2.1; review 194528478).
+                        self._record_cache_declaration(hint_info, affinity_session_id, getattr(role, "value", ""))
+                    obs_collector.record_allocate(role, "ok", time.perf_counter() - t_alloc_start)
+                    if role in (PDRole.ROLE_P, PDRole.ROLE_U):
+                        record_selection_kv_context(
+                            req_info,
+                            selected_instance_id=out_instance.id,
+                            selected_endpoint_id=out_endpoint.id,
+                            candidate_policy=candidate_policy,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Local update failed after allocation instance=%s endpoint=%s req_id=%s: %s",
+                        out_instance.id,
+                        out_endpoint.id,
+                        req_info.req_id,
+                        exc,
+                    )
+                return out_instance, out_endpoint, receipt
+            if status == STATUS_OVERFLOW:
+                logger.error("Workload ledger full instance=%s endpoint=%s", *pair)
             if status == STATUS_CHANGED:
                 if not pinned_target:
                     use_authoritative = True
                 continue
-            if status in (STATUS_BLOCKED, STATUS_SLOT_INVALID):
+            if status in (STATUS_BLOCKED, STATUS_SLOT_INVALID, STATUS_OVERFLOW):
                 excluded.add(pair)
                 if pinned_target:
                     if migration_fallback_pin is not None:
-                        return await _fallback_to_own_pin("target_blocked")
+                        return await _fallback_to_own_pin(
+                            "target_overflow" if status == STATUS_OVERFLOW else "target_blocked"
+                        )
                     if can_fallback_from_affinity_pin:
-                        reason = "target_slot_invalid" if status == STATUS_SLOT_INVALID else "target_blocked"
+                        if status == STATUS_SLOT_INVALID:
+                            reason = "target_slot_invalid"
+                        elif status == STATUS_OVERFLOW:
+                            reason = "target_overflow"
+                        else:
+                            reason = "target_blocked"
                         return await _fallback_to_policy(reason)
                     obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
                     return None
@@ -2770,8 +2815,28 @@ class AsyncSchedulerClient:
             )
         return False
 
+    def _release_ticket(self, ticket: AllocationTicket) -> tuple[int, float | None]:
+        """Retired slots never migrate. Do not bind a stale receipt to a replacement."""
+        from motor.coordinator.scheduler.runtime.workload_shm.native import (
+            STATUS_NOT_ATTACHED,
+            STATUS_OK,
+            STATUS_SLOT_INVALID,
+        )
+
+        native = self._workload_reader.native if self._workload_reader else None
+        if native is None:
+            return STATUS_NOT_ATTACHED, None
+        if native.epoch != ticket.shm_epoch:
+            return STATUS_OK, None
+        status, actual = native.cas_sub_floor0(
+            ticket.instance_id, ticket.endpoint_id, ticket.slot_tag, ticket.active_tokens, slot=ticket.slot
+        )
+        if status == STATUS_SLOT_INVALID:
+            return STATUS_OK, None
+        return status, actual
+
     async def update_workload(self, params: UpdateWorkloadParams) -> bool:
-        """Release path: CAS-sub floor 0 on schema-4 SHM (no UPDATE_WORKLOAD ZMQ)."""
+        """Release only the allocation captured at commit, even after a cache refresh."""
         from motor.coordinator.scheduler.runtime.workload_shm.native import STATUS_OK
 
         role_str = params.role.value if hasattr(params.role, "value") else str(params.role)
@@ -2792,46 +2857,36 @@ class AsyncSchedulerClient:
                 params.req_id,
             )
             return False
-        meta = self._workload_reader.entry_meta(params.instance_id, params.endpoint_id)
-        if meta is None:
-            logger.warning(
-                "update_workload slot missing instance_id=%s endpoint_id=%s req_id=%s",
-                params.instance_id,
-                params.endpoint_id,
-                params.req_id,
-            )
+        change = params.workload_change
+        if not isinstance(change, AllocatedWorkload):
+            logger.error("Release refused without allocation ticket req_id=%s", params.req_id)
             return False
-        delta = abs(float(params.workload_change.active_tokens))
-        status, actual = self._workload_reader.native.cas_sub_floor0(
-            params.instance_id,
-            params.endpoint_id,
-            int(meta["generation"]),
-            delta,
-            slot=meta.get("slot"),
-        )
+        ticket = change.ticket
+        if (ticket.instance_id, ticket.endpoint_id) != (params.instance_id, params.endpoint_id):
+            logger.error("Release ticket does not match endpoint req_id=%s", params.req_id)
+            return False
+        status, actual = self._release_ticket(ticket)
         if status != STATUS_OK:
-            logger.warning(
-                "cas_sub_floor0 failed status=%s instance_id=%s endpoint_id=%s role=%s req_id=%s",
-                status,
-                params.instance_id,
-                params.endpoint_id,
-                role_str,
-                params.req_id,
-            )
+            logger.warning("Workload release failed status=%s req_id=%s", status, params.req_id)
             return False
+        if actual is None:
+            # A retired allocation is terminal. Never retry against the replacement.
+            return True
+        meta = self._workload_reader.entry_meta(params.instance_id, params.endpoint_id)
+        if meta is None or (meta["slot"], meta["slot_tag"]) != (ticket.slot, ticket.slot_tag):
+            return True
         try:
             role = params.role if isinstance(params.role, PDRole) else PDRole(params.role)
         except ValueError:
             role = PDRole.ROLE_U
         meta["active_tokens"] = actual
-        # CAS already committed above; a cache-patch failure must not turn this into a retry
+        # Release already committed above; a cache-patch failure must not turn this into a retry
         # (a second cas_sub_floor0 would subtract the same delta twice).
         try:
             self._cache.patch_workload_from_shm(params.instance_id, params.endpoint_id, role, actual)
         except Exception as e:
             logger.warning(
-                "update_workload cache patch failed after CAS success instance_id=%s endpoint_id=%s "
-                "role=%s req_id=%s: %s",
+                "update_workload cache patch failed after release instance_id=%s endpoint_id=%s role=%s req_id=%s: %s",
                 params.instance_id,
                 params.endpoint_id,
                 role_str,
@@ -2861,7 +2916,14 @@ class AsyncSchedulerClient:
 
             shm_name = data.get("workload_shm_name")
             if shm_name:
-                need_attach = not self._workload_reader or getattr(self._workload_reader, "_shm_name", None) != shm_name
+                epoch = data.get("workload_shm_epoch")
+                reader = self._workload_reader
+                need_attach = (
+                    not reader
+                    or reader.shm_name != shm_name
+                    or reader.native is None
+                    or (epoch is not None and reader.native.epoch != epoch)
+                )
                 if need_attach:
                     if self._workload_reader:
                         self._workload_reader.detach()
@@ -2872,6 +2934,9 @@ class AsyncSchedulerClient:
                     self._workload_reader = WorkloadSharedMemoryReader(shm_name)
                     try:
                         self._workload_reader.attach()
+                        if epoch is not None and self._workload_reader.native.epoch != epoch:
+                            self._workload_reader.detach()
+                            raise RuntimeError("Workload mapping changed during attach")
                     except Exception as e:
                         logger.error(
                             "Workload shm %s attach failed: %s",

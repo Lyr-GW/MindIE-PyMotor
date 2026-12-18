@@ -10,10 +10,8 @@
 
 """
 Shared memory layout for workload data.
-Header 64B + Entry 32B × N. Little-endian. SCHEMA_VERSION=5.
-Control-plane membership uses header seqlock; per-slot active_tokens / total_requests are
-AtomicU64 CAS at offsets 16/24 (8-aligned). Sequence odd means writer in progress
-(membership snapshot).
+Schema 7, little-endian. The seqlock protects membership snapshots.
+Only use the pack/unpack helpers on private buffers. Live words require native atomic access.
 """
 
 import struct
@@ -29,7 +27,8 @@ MAGIC = 0x574B4C44
 # Schema 5: entry widened 24B -> 32B, total_requests (cumulative allocations) at offset 24.
 # Incompatible: Mgmt and every Infer Worker must run the same schema; the Rust attach and the
 # Python reader hard-reject foreign schemas instead of misreading a different entry stride.
-SCHEMA_VERSION = 5
+# Schema 7 adds a 128-bit epoch and tagged 128-bit ledger and metrics words.
+SCHEMA_VERSION = 7
 
 # Role mapping: prefill=0, decode=1, hybrid=2, encode=3
 ROLE_PREFILL = 0
@@ -37,22 +36,16 @@ ROLE_DECODE = 1
 ROLE_HYBRID = 2
 ROLE_ENCODE = 3
 
-# Header: 64 bytes
-# magic 4B, schema 2B, padding 2B, sequence 8B (seqlock), entry_count 4B, max_entries 4B,
-# instance_version 8B (bumped when instance/endpoint set changes),
-# heartbeat_sequence 8B (Scheduler bumps ~1/s),
-# prefill_sequence 8B, decode_sequence 8B, hybrid_sequence 8B
-HEADER_SIZE = 64
-HEADER_FMT = "<I H H q I I Q Q Q Q Q"  # little-endian
+# Preserve offsets 0..63. Epoch, header and slot sizes, mode and reserved bytes follow.
+HEADER_SIZE = 128
+HEADER_FMT = "<I H H q I I Q Q Q Q Q 16s I I Q 32x"
 HEARTBEAT_OFFSET = 32  # bytes 32-40: heartbeat_sequence (Q)
 HEARTBEAT_STALE_SEC = 5.0  # If heartbeat unchanged for this long, Infer treats shm as stale
 
-# Entry: 32 bytes (schema 5)
-# instance_id 4B, endpoint_id 4B, role 1B, flags 1B, generation 2B, request_count 4B,
-# active_tokens 8B at offset 16, total_requests 8B at offset 24 (both 8-byte aligned
-# for AtomicU64 CAS on aarch64). The first 24 bytes are byte-compatible with schema 4.
-ENTRY_SIZE = 32
-ENTRY_FMT = "<i i B B H I d Q"
+# Metadata, tagged ledger, tagged stats and 16 bytes of padding.
+ENTRY_SIZE = 64
+ENTRY_FMT = "<iiB3xIdIIQI4x16x"
+TAG_MASK = (1 << 30) - 1
 
 # Entry flag bits (must match workload_shm_rs/src/layout.rs).
 FLAG_BLOCKED = 0b0000_0001
@@ -64,7 +57,7 @@ DEFAULT_WORKLOAD_SHM_MAX_ENTRIES = 10240
 
 @dataclass(frozen=True)
 class WorkloadShmEntry:
-    """Single workload entry (32 bytes). Used by pack_entry/unpack_entry and writer."""
+    """Single workload entry (64 bytes). Used by pack_entry/unpack_entry and writer."""
 
     instance_id: int
     endpoint_id: int
@@ -74,11 +67,12 @@ class WorkloadShmEntry:
     generation: int = 0
     request_count: int = 0
     total_requests: int = 0
+    slot_tag: int = 0
 
 
 @dataclass(frozen=True)
 class WorkloadShmHeader:
-    """Header fields for workload shared memory (64 bytes). Used by pack_header/unpack_header."""
+    """Header fields for workload shared memory (128 bytes). Used by pack_header/unpack_header."""
 
     magic: int
     schema_version: int
@@ -90,10 +84,11 @@ class WorkloadShmHeader:
     prefill_sequence: int = 0
     decode_sequence: int = 0
     hybrid_sequence: int = 0
+    epoch: int = 0
 
 
 def pack_header(header: WorkloadShmHeader) -> bytes:
-    """Pack header into 64 bytes. Unsigned sequence fields are normalized to uint64."""
+    """Pack header into 128 bytes. Unsigned sequence fields are normalized to uint64."""
     instance_version = header.instance_version
     heartbeat_sequence = header.heartbeat_sequence
     prefill_sequence = header.prefill_sequence
@@ -122,11 +117,15 @@ def pack_header(header: WorkloadShmHeader) -> bytes:
         prefill_sequence,
         decode_sequence,
         hybrid_sequence,
+        header.epoch.to_bytes(16, "little"),
+        HEADER_SIZE,
+        ENTRY_SIZE,
+        128,
     )
 
 
 def unpack_header(buf: memoryview) -> WorkloadShmHeader:
-    """Parse 64-byte header from buffer. Returns WorkloadShmHeader."""
+    """Parse 128-byte header from buffer. Returns WorkloadShmHeader."""
     if len(buf) < HEADER_SIZE:
         raise ValueError(f"Buffer too small for header: {len(buf)} < {HEADER_SIZE}")
     t = struct.unpack(HEADER_FMT, buf[:HEADER_SIZE])
@@ -141,21 +140,25 @@ def unpack_header(buf: memoryview) -> WorkloadShmHeader:
         prefill_sequence=t[8],
         decode_sequence=t[9],
         hybrid_sequence=t[10],
+        epoch=int.from_bytes(t[11], "little"),
     )
 
 
 def pack_entry(entry: WorkloadShmEntry) -> bytes:
-    """Pack single entry into 32 bytes."""
+    """Pack single entry into 64 bytes."""
+    if not 0 <= entry.slot_tag <= TAG_MASK:
+        raise ValueError("slot_tag outside uint30 range")
     return struct.pack(
         ENTRY_FMT,
         entry.instance_id,
         entry.endpoint_id,
         entry.role,
-        entry.flags,
         entry.generation,
-        entry.request_count,
         entry.active_tokens,
+        entry.request_count,
+        (entry.flags << 30) | entry.slot_tag,
         entry.total_requests,
+        entry.slot_tag,
     )
 
 
@@ -169,11 +172,12 @@ def unpack_entry(buf: memoryview, slot: int) -> WorkloadShmEntry:
         instance_id=t[0],
         endpoint_id=t[1],
         role=t[2],
-        flags=t[3],
-        generation=t[4],
+        flags=t[6] >> 30,
+        generation=t[3],
         request_count=t[5],
-        active_tokens=t[6],
+        active_tokens=t[4],
         total_requests=t[7],
+        slot_tag=t[6] & TAG_MASK,
     )
 
 

@@ -1,6 +1,6 @@
 # Coordinator 调度热路径 Rust 重构设计
 
-> 状态：本分支已实现 R1–R4 代码路径（schema 4；无独立 Scheduler 进程；热路径 CAS）。§13.2 性能验收需 NPU 集群对照，不在单机交付范围。
+> 状态：本分支已实现 R1–R4 代码路径（schema 7；无独立 Scheduler 进程；热路径 CAS）。§13.2 性能验收需 NPU 集群对照，不在单机交付范围。
 > 基线代码：`b94fc20b`（2026-08-15，`master`）
 > 相关文档：[熔断设计](circuit_breaker_design.md)、[精度检测](fault_tolerance/precision_detection.md)、[KV Conductor](kv_conductor.md)、[Coordinator开发者指南](../developer_guide/components/coordinator.md)
 
@@ -276,14 +276,14 @@ select_and_allocate（Worker 本地，无 ZMQ）:
   1. Rust atomic load 本 role 全部 slot → patch cache
      （成员表按 instance_version 缓存；token 每次都 load）
   2. Python policy 打分（公式与现网同一套函数）
-  3. slot_cas_add(slot, expected=当时 tokens, delta=demand)
+  3. slot_cas_add(slot, slot_tag, expected=当时 tokens, delta=demand)
        Ok      → 等价 fast-path
        Blocked → 槽已熔断，从候选去掉，回到 2
        Changed → 等价慢路径：回到 1，用新鲜 load 重打分
-  4. 记下 committed，写入 RequestManager
+  4. 将带 AllocationTicket 的 committed 写入 RequestManager
 
 release:
-  slot_cas_sub_floor0(slot, delta=committed)   # 与现网 clamp 到 0 一致
+  校验 epoch 后执行 slot_cas_sub_floor0(ticket.slot, ticket.slot_tag, ticket.active_tokens)   # 与现网 clamp 到 0 一致
 ```
 
 Hybrid：1 次 allocate + 1 次 release。Unified PD：P、D 各一次，与现在次数相同，只是不再进 Scheduler。
@@ -292,125 +292,66 @@ Hybrid：1 次 allocate + 1 次 release。Unified PD：P、D 各一次，与现�
 
 | 决策 | 选择 | 不选 | 原因 |
 |------|------|------|------|
-| D1 账本 SoT | POSIX SHM + per-slot AtomicU64 | Python `InstanceManager.workload` | 多进程可见、无 RPC |
+| D1 账本 SoT | POSIX SHM + 每槽两个 AtomicU128 | Python `InstanceManager.workload` | 多进程可见、无 RPC |
 | D2 成员表 SoT | Mgmt 单写 + header seqlock | Worker 自己增删 slot | ADD/DEL 低频，避免槽位 ABA 失控 |
 | D3 仲裁 | CAS-expected + 本地重选 | 盲目 fetch_add；或保留 ALLOCATE RPC | 满足 R4；又删掉热路径 ZMQ |
 | D4 Rust 形态 | `cdylib` + C ABI + ctypes | 独立进程；pyo3/maturin | 见 §8 |
 | D5 打分语言 | Python 现有 policy | Rust 重写公式 | R4；KVA 还依赖 Conductor HTTP |
 | D6 熔断最终闸 | SHM slot `flags.blocked` + CAS 检查 | 只靠 Worker 本地 set | 替代 ALLOCATE 里的 `_is_instance_circuit_open` |
-| D7 浮点 | f64 bit-CAS | 改成整数 milli-token | 不改 `Workload.active_tokens` 类型与公式 |
+| D7 浮点 | 含 f64 的 128 位 CAS | 改成整数 milli-token | 不改 `Workload.active_tokens` 类型与公式 |
 | D8 ZMQ 路径 | Mgmt bind 原 `scheduler_frontend` / `scheduler_instance_pub` | 立刻改名 | 减小 Worker/Obs 连接代码 diff；后续可改名 |
 
-## 5. 共享内存设计（Schema 4）
+## 5. 共享内存设计（Schema 7）
 
-### 5.1 两平面
+### 5.1 为什么要把代次放进 CAS
 
-这是整套方案的核心：
+[Issue #1148](https://gitcode.com/Ascend/MindIE-Motor/issues/1148) 涉及 [!1815](https://gitcode.com/Ascend/MindIE-Motor/pull/1815) 检视中提出的槽位复用风险。原先 Worker 先查身份，再对 64 位浮点负载做 CAS。若 Mgmt 在这两步之间将 A 替换为负载同为 0 的 B，旧 CAS 仍能把 B 的负载改成 40。释放时若再查当前身份，还可能扣掉新一代的负载。
 
-```text
-控制面（低频，仅 Mgmt 写）
-  槽里是谁、instance_version、blocked flags、heartbeat
-  成员表变更走 header seqlock（与今天 snapshot 同构）
-
-数据面（每请求，N 个 Worker 写）
-  只对已知 slot 做 CAS add/sub
-  不走全局 seqlock，不走 ZMQ
-```
-
-今天把 token 更新也绑进全局 seqlock，所以 Reader 能靠 `role_sequence` 跳过扫表。多写者之后 **每次选点必须 atomic load tokens**，否则看不见别人的 allocate。`role_sequence` / `instance_version` 只表示**成员变化**。
-
-### 5.2 字节布局
-
-总大小保持 `64 + 10240 × 24`，便于灰度时按容量创建。Magic 仍为 `0x574B4C44`（`"WKLD"`）。`SCHEMA_VERSION = 4`。不兼容 schema 3 读者（硬拒绝，与今天 schema mismatch 行为一致）。
-
-**Header 64B**（little-endian）：
-
-| Offset | Size | 字段 | 谁写 | 说明 |
-|--------|------|------|------|------|
-| 0 | 4 | magic | Mgmt 创建时 | `0x574B4C44` |
-| 4 | 2 | schema_version | Mgmt | `4` |
-| 6 | 2 | padding | — | 0 |
-| 8 | 8 | membership_seqlock | Mgmt | 奇数=成员表写入中；偶数=稳定。**不因 token CAS 而变化** |
-| 16 | 4 | entry_count | Mgmt | 有效槽数 |
-| 20 | 4 | max_entries | Mgmt | 10240 |
-| 24 | 8 | instance_version | Mgmt | REFRESH 导致成员变化时 +1 |
-| 32 | 8 | heartbeat_sequence | Mgmt ~1s | `AtomicU64` Relaxed；不进 seqlock |
-| 40 | 8 | prefill_membership_seq | Mgmt | 仅 P 成员变化时 +1 |
-| 48 | 8 | decode_membership_seq | Mgmt | 仅 D |
-| 56 | 8 | hybrid_membership_seq | Mgmt | 仅 U；Encode 无独立字段，读全局 membership_seqlock |
-
-**Entry 24B**：
-
-| Offset | Size | 字段 | 原子性 |
-|--------|------|------|--------|
-| 0 | 4 | instance_id | 仅 snapshot 时写 |
-| 4 | 4 | endpoint_id | 仅 snapshot 时写 |
-| 8 | 1 | role | 0=P 1=D 2=U 3=E |
-| 9 | 1 | flags | bit0=`BLOCKED`（熔断 OPEN）；bit1=`VALID` |
-| 10 | 2 | generation | 槽位复用时 +1，降低 ABA |
-| 12 | 4 | reserved | 0 |
-| 16 | 8 | active_tokens | **AtomicU64**，payload 为 `f64::to_bits`；必须 8 对齐 |
-
-实现相对早期草稿的唯一布局修正：`active_tokens` 在 **偏移 16**（reserved 在 12）。24B 步长下偏移 12 只有 4 字节对齐，aarch64 上对 `AtomicU64` 会 bus error。字段集合、24B 大小与 CAS 语义不变。
-
-CAS 必须同时校验 `(instance_id, endpoint_id, generation)` 仍匹配调用方记忆，防止 DEL 后槽被新 endpoint 占用。
-
-### 5.3 内存序
-
-| 操作 | ordering |
-|------|----------|
-| membership seqlock：writer 置奇 / 置偶 | `Release` 写 sequence；reader `Acquire` 读 |
-| `active_tokens` CAS | `AcqRel` |
-| `active_tokens` load（打分） | `Acquire` |
-| flags `BLOCKED` | `AcqRel`（Mgmt 写，Worker CAS 时一起检查） |
-| heartbeat | `Relaxed`（只做存活探测） |
-
-跨进程 POSIX SHM 上的 `std::sync::atomic` 在 Linux/aarch64、x86_64 上与 C++11 同进程共享对象模型一致；本方案 **只支持 Linux**（与现网 SHM 测试 skip Windows 一致）。
-
-### 5.4 f64 CAS 加减
-
-硬件没有 `atomic f64 add`。实现：
+同一共享段内，每个物理槽位独立维护 `slot_tag`。标签从 1 开始，删除时保留最后一次使用的标签，再次发布才递增。下图中 A 重新出现也不能沿用旧凭据。
 
 ```text
-fn cas_add(slot, expected_bits, delta) -> Result:
-    if !delta.is_finite() || delta < 0: return BadArg
-    loop:
-        cur = atomic_load(Acquire)
-        if flags & BLOCKED: return Blocked
-        if (iid,eid,gen) mismatch: return SlotInvalid
-        if cur != expected_bits: return Changed(cur)   # 触发重选，不要在本槽硬加
-        new_f = f64::from_bits(cur) + delta
-        if cas(cur, new_f.to_bits(), AcqRel): return Ok
-        # cas 失败：有人抢先，返回 Changed，让 Python 重打分
+时间         slot 0          slot 1                         slot 2
+t0           C · tag 3       A · tag 100 · tokens 0         D · tag 8
+                              └─ Worker 读到 tag 100，拟加 40
+t1           C · tag 3       空 · tag 100 · VALID 0         D · tag 8
+t2           C · tag 3       B · tag 101 · tokens 0         D · tag 8
+                              └─ 旧 CAS 失败，B 仍为 0
+t3           C · tag 3       A · tag 102 · tokens 0         D · tag 8
+                              └─ 旧 A 的释放凭据失效
 ```
 
-释放：
+### 5.2 共享段和槽位布局
 
-```text
-fn cas_sub_floor0(slot, delta):
-    if !delta.is_finite() || delta < 0: return BadArg
-    loop:
-        cur = load
-        new_f = max(0.0, from_bits(cur) - delta)
-        if cas(cur, to_bits(new_f)): return Ok
-```
+共享段按小端编码，总长为 `128 + 64 × max_entries` 字节。默认 10240 个槽位。头部前 64 字节保留 magic、schema、成员表序号、条目数、容量、实例版本、心跳和三类角色序号。偏移 64 存放新建时随机生成的 128 位 epoch，80 和 84 分别存放头长和步长，88 存放模式 128。即使同名段重建后槽号和标签相同，epoch 也可区分两次映射。
 
-与现网 `active_tokens < 0` 则 clamp 0、并 rebuild `gathered_workload` 对齐：`gathered` **不再单独原子**；打分时对实例内各 endpoint slot load 再求和（O(DP)）。
+| 槽内字节偏移 | 存储类型 | 内容 |
+|---|---|---|
+| 0–7 | AtomicU64 | instance_id 和 endpoint_id 各 32 位 |
+| 8–15 | AtomicU64 | role、保留位和 32 位逻辑 generation |
+| 16–31 | AtomicU128 主账本 | 从高到低为 VALID 1 位、BLOCKED 1 位、slot_tag 30 位、request_count 32 位、active_tokens 的 f64 原始位 64 位 |
+| 32–47 | AtomicU128 累计指标 | 高 64 位保存零扩展的同一 slot_tag，低 64 位为 total_requests |
+| 48–63 | 保留 | 每槽 64 字节对齐，两个原子字均满足 16 字节对齐 |
 
-释放路径允许无 expected 的 floor-CAS（请求结束时槽值已被别人改变是正常的）；**allocate 路径禁止**无 expected 的盲目 add，否则违反 R4。
+主账本决定分配是否成功。累计指标只在成功分配后按原 tag 独立 CAS 加一，遇到换代立即停止，到达 u64 上限后保持饱和。旧 Worker 的延迟统计不会污染新一代。两次 CAS 之间读者可能看到暂时落后的累计数，Worker 此时崩溃可能造成漏计。打分跳过累计指标读取，释放只更新主账本。两个原子字不提供联合事务。
 
-### 5.5 成员表 snapshot（仅 Mgmt）
+### 5.3 Mgmt 发布和熔断
 
-`REFRESH_INSTANCES` 本地落地后：
+Mgmt 单写成员表。快照开始将序号置奇，暂存计划，提交前检查容量、重复身份、在用槽位迁移和标签耗尽。通过后逐槽发布，最后发布新版本和偶数序号。Worker 批量读取前后检查序号，普通负载变更不递增序号。
 
-1. 从 `InstanceManager` 扫 E/P/D/U 全部 available endpoint（与今天 `_collect_entries_and_slot_map` 相同顺序，保证并列打破稳定）
-2. seqlock 置奇
-3. 写 entry 的 iid/eid/role/generation/flags。**已有 pair 的 tokens 禁止普通 store**：同槽留下 Worker CAS 值；换槽则 atomic-load 旧槽当前值再写入新槽。新 pair 才用 IM 种子。Python 侧对仍存活的 pair **保持 slot 稳定**（新 pair 占最低空槽，下线 pair 打 INVALID 洞），避免成员表变化时把别人的槽前移盖掉在途 CAS。
-4. 只 bump 成员集合变化了的 role membership seq；`instance_version += 1`
-5. seqlock 置偶
-6. PUB `instances_changed`
+- 存活的 endpoint 保持原槽和两个计数。新成员沿用最低空闲槽优先策略，以 InstanceManager 提供的有限正负载初始化，其他初始值归零。禁止复制仍在变化的账本到另一槽位。
+- 相同 ID 的 job、角色、IP 或业务端口发生变化时切换逻辑 generation。Rust 先撤销 VALID，再重置指标、写入身份并发布带新标签的主账本。空洞及缩表尾部均失效。物理标签达到 `2^30 - 1` 后禁止继续复用，需重建共享段，避免回绕。
+- 熔断只对主账本执行原子置位或清位，不覆盖并发负载，无需等待 Worker 释放槽位锁。已熔断的槽允许释放。
 
-超过 10240 槽仍截断并打 warning（保持现行为）。
+### 5.4 分配与释放
+
+1. Worker 读取候选槽号、身份和标签，按现有公式打分。Rust 核对 ID、VALID、标签、BLOCKED 和预期负载。若策略使用在途请求数，可额外传入 `expected_request_count`，变化时返回 Changed。当前内置策略保持原打分语义。
+2. 以完整主账本为比较值，一次 CAS 同时写入新负载和在途请求数。即使 KV 全命中、增量为 0，也正常增加在途和累计请求数。负载非有限或在途数耗尽时拒绝增加。仅计数竞争且策略未要求计数匹配时可在 Rust 内重试，达到重试上限返回 Changed 供 Worker 重选。
+3. 成功后将不可变 `AllocationTicket(epoch, iid, eid, slot_tag, slot, active_tokens)` 保存在 Worker 本地。常规释放、回滚、残留清理及 P/D 分支都传递原凭据。缺失凭据时拒绝扣减，不通过当前缓存补造。
+4. 释放先核对 epoch，再对原槽和标签执行 CAS，负载下限为 0，在途数减一。竞争失败后重新校验标签。已退役的凭据直接结束，不写新账本。在途数为 0 时拒绝继续扣减。这套协议不负责进程崩溃后的负载回收或同一代内的逐请求去重。
+
+### 5.5 运行条件和代价
+
+仅支持小端 64 位目标。创建和挂载均要求 `portable_atomic::AtomicU128::is_lock_free()` 为真，禁止依赖进程私有锁回退。挂载同时校验 schema、模式、步长、对齐和映射长度。所有进程统一通过 Rust 按完整原子字访问。槽位从 32 字节增至 64 字节，同槽竞争仍可能触发重试，实际吞吐与尾延迟需在目标 CPU 上测量。
 
 Heartbeat：Mgmt 每 1s `heartbeat_sequence += 1`。Worker 5s 不变 → 认为 Mgmt 不健康，停止用 SHM 打分，走 `GET_AVAILABLE_INSTANCES` 或直接 503（与今天 stale 行为对齐：先 GET 再尝试）。
 
@@ -420,15 +361,15 @@ SHM 名：`mindie_workload_<mgmt_pid>`。创建遇 `EEXIST` 则 unlink 再建（
 
 CPython `multiprocessing.shared_memory` 在 attach 方进程退出时，resource_tracker 可能把仍在用的 POSIX 对象 `shm_unlink`。Rust 路径应：
 
-- Mgmt：`shm_open(O_CREAT)` + `mmap`，**自己**持有 fd 直到进程退出
-- Worker：Rust `shm_open` + `mmap`，**不要**经 Python `SharedMemory` attach；或 attach 后立刻 `resource_tracker.unregister`
+- Mgmt：`shm_open(O_CREAT)` + `mmap`，映射成功后关闭 fd，保留映射
+- Worker：Rust `shm_open` + `mmap`，**不要**经 Python `SharedMemory` attach；仅使用原生库管理映射
 - 只有 Mgmt（创建者）在正常退出时 `shm_unlink`
 
 ## 6. 算法不变：CAS-expected 如何等价 ALLOCATE
 
 ### 6.1 映射表
 
-| 现网 ALLOCATE | Schema 4 |
+| 现网 ALLOCATE | Schema 7 |
 |---------------|----------|
 | `role_seq` + `instance_version` 匹配 → fast-path 接受 top-1 | CAS 时 `expected` 仍等于打分时 load → Ok |
 | sequence 已变 → 权威重排 | CAS 返回 Changed → 重新 load + 同一套 Python 打分函数 |
@@ -564,56 +505,13 @@ IPC 地址第一期仍用 `scheduler_frontend` / `scheduler_instance_pub`，避�
 
 ### 8.3 Crate 布局
 
-不要塞进 `kv_conductor/`。新建：
+`motor/coordinator/workload_shm_rs/src/` 中，`lib.rs` 实现 POSIX 映射、快照发布及 C ABI，`layout.rs` 定义布局，`ledger.rs` 实现槽位和原子操作，`error.rs` 定义状态码。依赖为 `libc` 和 `portable-atomic`。
 
-```text
-motor/coordinator/workload_shm_rs/
-├── Cargo.toml                 # crate-type = ["cdylib", "rlib"]
-├── src/
-│   ├── lib.rs                 # C ABI 导出
-│   ├── layout.rs              # 与 Python layout.py 同一套常量
-│   ├── seqlock.rs             # 仅成员表
-│   ├── slot.rs                # per-slot CAS
-│   └── error.rs
-└── tests/                     # cargo test：seqlock、CAS 争用、floor0、blocked
-```
+### 8.4 C ABI
 
-可选后续：Cargo workspace 把 `kv_conductor` 与本 crate 收在一起；第一期独立 `Cargo.toml` 即可，降低与 conductor 依赖（libzmq）的耦合。本 crate **不依赖 zmq / tokio / axum**。
+ABI 5 对应 Schema 7。Python 在使用共享段前检查两个版本。创建入口为 `mindie_wl_create_v7`，`mindie_wl_epoch` 返回 epoch 的两个 64 位半部。分配入口 `mindie_wl_cas_add_v7` 以 -1 表示不校验预期在途数。分配和释放都必须指定原槽号、ID 和物理标签。批量打分使用 32 字节解码结构，监控读取在其末尾追加 8 字节累计请求数，generation 和 slot_tag 分别使用 u32，原子字不跨越 ctypes 边界。
 
-建议 `Cargo.toml` 依赖保持极小：`libc`（`shm_open`/`mmap`）。原子用 `std::sync::atomic`。
-
-### 8.4 C ABI（稳定、窄）
-
-所有导出 `extern "C"`，整数错误码，不抛跨 FFI 异常。字符串为 UTF-8 + 显式 len，或纯整数句柄。
-
-```c
-typedef int32_t shm_status;
-/* 0 Ok, 1 Changed, 2 Blocked, 3 SlotInvalid, 4 SchemaMismatch,
-   5 NotAttached, 6 NoSpace, 7 Syscall */
-
-shm_status mindie_wl_create(const char* name, uint32_t max_entries, uint64_t* handle);
-shm_status mindie_wl_attach(const char* name, uint64_t* handle);
-shm_status mindie_wl_close(uint64_t handle, int unlink);   /* 仅创建者 unlink=1 */
-
-shm_status mindie_wl_snapshot_begin(uint64_t h);
-shm_status mindie_wl_snapshot_write_entry(uint64_t h, uint32_t slot, const entry_t*);
-shm_status mindie_wl_snapshot_commit(uint64_t h, uint32_t entry_count, int bump_instance_version);
-
-shm_status mindie_wl_heartbeat(uint64_t h);
-shm_status mindie_wl_set_blocked(uint64_t h, int32_t instance_id, uint8_t blocked);
-
-shm_status mindie_wl_load_role(uint64_t h, uint8_t role, entry_t* out, uint32_t cap, uint32_t* n,
-                               uint64_t* instance_version, uint64_t* membership_seq);
-
-shm_status mindie_wl_cas_add(uint64_t h, int32_t iid, int32_t eid, uint16_t gen,
-                             uint64_t expected_bits, double delta, uint64_t* actual_bits);
-shm_status mindie_wl_cas_sub_floor0(uint64_t h, int32_t iid, int32_t eid, uint16_t gen,
-                                    double delta, uint64_t* actual_bits);
-```
-
-`entry_t` 与 24B 槽一一对应（含 `generation`、`flags`、`active_tokens` 的 f64 或 bits）。Python `ctypes.Structure` 对齐到 24。
-
-ABI 版本：在 `.so` 导出 `mindie_wl_abi_version() -> uint32_t`，与 `SCHEMA_VERSION` 解耦（ABI 变了但 layout 可不变）。
+状态码 0–8 沿用原定义，新增 9 Overflow 和 10 UnsupportedAtomics。升级需重建原生库并配套重启 Mgmt 和所有 Worker，禁止混用旧映射或旧库。
 
 ### 8.5 构建与打包
 
@@ -636,7 +534,7 @@ if os.path.isfile(_shm_so):
 
 `.pre-commit-config.yaml`：将 `cargo fmt` / `cargo clippy -D warnings` 的 `files:` 从只 `^motor/kv_conductor/` 扩到新 crate（两条 hook 或改成 workspace）。
 
-`AGENTS.md` / `.agent/skills/motor-dev/references/coordinator.md`：与实现 **同一 PR** 更新进程图、SHM layout（schema 4）、RPC 表。这是仓库 Skill Sync 铁律。
+`AGENTS.md` / `.agent/skills/motor-dev/references/coordinator.md`：与实现 **同一 PR** 更新进程图、SHM layout（schema 7）、RPC 表。这是仓库 Skill Sync 铁律。
 
 Docker：`docker/mindie-motor-vllm/master/Dockerfile` 安装 gcc/curl/libzmq（cargo 链接、rustup 与 kv-conductor 所需）；`build.sh` 通过 `scripts/ensure_rust.sh` 探测或 rustup 安装 cargo，pip install 后删除 rustup，运行镜像不保留工具链。该 Dockerfile 默认 `SKIP_WORKLOAD_SHM_BUILD=0` 与 `SKIP_KV_CONDUCTOR_BUILD=0`，避免把宿主机已有 `.so`/二进制打进镜像（glibc/ABI）。版本化 Dockerfile 在 bump 到含本逻辑的 commit 后同样走 `build.sh`。workload-shm crate 无 libzmq 依赖。本地 `bash build.sh` 默认复用已有 `lib/` 与 `bin/`。
 
@@ -822,7 +720,7 @@ P1 起对这些用例的策略是：**改写成公共 API / 字节契约，或�
 | 同上 | expected 过期 → Changed，值不被盲目 add | 盲目 `fetch_add` 则红 |
 | 同上 | `cas_sub_floor0` 不写出负数 | 负值则红 |
 | 同上 | `set_blocked` 后 `cas_add` → Blocked，tokens 不变 | P3 可先在 P2 用 flags |
-| 同上 | generation 变化 → SlotInvalid | schema 4 |
+| 同上 | slot_tag 变化 → SlotInvalid | schema 7 |
 | 同上 | `multiprocessing.spawn` 双进程对同一 SHM CAS，最终值 = Σ delta | **R1 核心验收** |
 | 同上 | 无 `.so` 时加载失败信息明确，不静默落到错误 Python 账本 | R-6 |
 
@@ -939,7 +837,7 @@ P0 钉门禁与补契约（测试为主，代码只抽函数）
 **做什么（测试先红）**
 
 1. 打开 `test_workload_shm_native.py` 的 CAS / 多进程用例（去掉 skip）。
-2. schema 4：per-slot CAS、`generation`、`flags`；Reader **每次** atomic load tokens。
+2. schema 7：per-slot CAS、`generation`、`flags`；Reader **每次** atomic load tokens。
 3. `select_and_allocate` 改为 CAS-expected 循环；删除 Worker 热路径 `ALLOCATE_ONLY` / `UPDATE_WORKLOAD`。
 4. Scheduler 进程可暂时保留作控制面（CB/精度/PUB），ALLOCATE handler 变为死代码后删除，**不要**做成 shadow RPC。
 
@@ -1076,7 +974,7 @@ P99(T_sched→P)_优化后  ≤  0.5 × P99(T_sched→P)_优化前
 | G1 | `bash tests/run_tests.sh tests/coordinator/` 全绿 | 命令 |
 | G2 | §11.2 金标文件相对重构前 **断言未改弱** | review diff |
 | G3 | 新 crate `cargo test` + `cargo clippy -D warnings` 通过 | 命令 |
-| G4 | `references/coordinator.md` 与代码一致（无 Scheduler 进程、schema 4、热路径 RPC 已删） | 文档 diff |
+| G4 | `references/coordinator.md` 与代码一致（无 Scheduler 进程、schema 7、热路径 RPC 已删） | 文档 diff |
 | G5 | 无 pyo3/maturin；`build.sh` 产出的 wheel 含 `.so` | 构建日志 |
 
 #### 证明 R1
@@ -1176,7 +1074,7 @@ P3 功能工程证明勾完（§13.1 + §13.3）
 
 | 路径 | 说明 |
 |------|------|
-| `workload_shm/layout.py` | schema 4 |
+| `workload_shm/layout.py` | schema 7 |
 | `writer.py` / `reader.py` | 调 native；Reader 每次 load tokens |
 | `scheduler_client.py` | 去掉 ALLOCATE/UPDATE 热路径 |
 | `scheduler_server.py` | P3 删除或拆出控制面到 Mgmt |
@@ -1199,7 +1097,7 @@ P3 功能工程证明勾完（§13.1 + §13.3）
 | ID | 风险 | 缓解 |
 |----|------|------|
 | R-1 | 并列分数打破顺序与单线程不完全一致 | 打分函数下沉共享；金标锁死无争用路径；争用路径只要求「用新账本重跑同一函数」 |
-| R-2 | snapshot 与 CAS 并发，槽被复用 | `generation` + `(iid,eid)` 校验；mismatch → SlotInvalid → 重选 |
+| R-2 | snapshot 与 CAS 并发，槽被复用 | 整字 CAS 同时校验标签和负载，分配失败重选，过期释放不写入 |
 | R-3 | CPython 误 unlink SHM | Rust 自己 `shm_open`；仅创建者 unlink |
 | R-4 | 满 10240 截断 | 保持现行为；超限 warning |
 | R-5 | HA 切主后 SHM 名随 Mgmt PID 变 | Worker 随 Inference 启停；切主走 GET |
@@ -1211,7 +1109,7 @@ P3 功能工程证明勾完（§13.1 + §13.3）
 
 1. Obs 是否 attach 只读 SHM 展示 load，还是继续只展示实例列表？
 2. `UPDATE_WORKLOAD` 的 `operation_id` 去重 FIFO（上限 100_000，且源码注释称尚无 producer）—— CAS 后是否还要？建议 **P3 删除**，释放幂等靠「同一 req 只 sub 一次」（RequestManager 已有 committed）。
-3. Encode role 无独立 membership seq（现网亦然）—— schema 4 是否补第四个 seq？建议保持与现网一致，避免无谓行为差。
+3. Encode role 无独立 membership seq（现网亦然）—— schema 7 是否补第四个 seq？建议保持与现网一致，避免无谓行为差。
 4. IPC 路径是否在 P3 顺便改名为 `mgmt_*`？建议 **P3 不改路径**，减少协同成本。
 
 ## 16. 需求追踪

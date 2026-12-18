@@ -9,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 """
-Native shared-memory writer contract (schema 4) and per-slot CAS.
+Native shared-memory writer contract (schema 7) and tagged CAS.
 
 Drives ``libmindie_workload_shm`` via ctypes and reads back with the production Python reader.
 """
@@ -73,20 +73,20 @@ def _read_with_python(name: str, role: PDRole | None = None) -> tuple[tuple[int 
 
 
 def test_native_reports_abi(lib):
-    """ABI version is stable; production segments are schema 5."""
+    """ABI version is stable; production segments are schema 7."""
     assert lib.mindie_wl_abi_version() >= MIN_ABI_VERSION
-    assert MIN_ABI_VERSION == 3
-    assert lib.mindie_wl_schema_version() == 5
+    assert MIN_ABI_VERSION == 5
+    assert lib.mindie_wl_schema_version() == 7
     name = _unique("ab")
     shm = WorkloadShm.create_v4(name, 4, lib=lib)
     try:
-        assert shm.read_header()["schema_version"] == SCHEMA_VERSION == 5
+        assert shm.read_header()["schema_version"] == SCHEMA_VERSION == 7
     finally:
         shm.close(unlink=True)
 
 
 def test_native_writer_roundtrips_to_python_reader(lib):
-    """Rust schema-4 snapshot -> production Python reader."""
+    """Rust schema-7 snapshot -> production Python reader."""
     name = _unique("rt")
     shm = WorkloadShm.create_v4(name, 16, lib=lib)
     try:
@@ -101,7 +101,7 @@ def test_native_writer_roundtrips_to_python_reader(lib):
         shm.heartbeat()
 
         header = shm.read_header()
-        assert header["schema_version"] == 5
+        assert header["schema_version"] == 7
         assert header["sequence"] % 2 == 0
         assert header["entry_count"] == 3
         assert header["instance_version"] == 1
@@ -220,7 +220,7 @@ def _poke_schema_version(name: str, schema: int) -> None:
 
 
 def test_schema_mismatch_is_refused(lib):
-    """A non-schema-5 header is refused by the Reader (runtime guard; attach-time gate is
+    """A non-schema-7 header is refused by the Reader (runtime guard; attach-time gate is
     covered by the Rust `attach_refuses_foreign_schema` test).
     """
     name = _unique("sm")
@@ -261,11 +261,11 @@ def _single_entry_segment(lib, tag: str) -> WorkloadShm:
     return shm
 
 
-def _cas_add_until_ok(shm: WorkloadShm, instance_id: int, endpoint_id: int, generation: int, delta: float) -> float:
+def _cas_add_until_ok(shm: WorkloadShm, instance_id: int, endpoint_id: int, slot_tag: int, delta: float) -> float:
     """Test-only: retry the same slot on CHANGED. Production allocate must not do this."""
     expected = 0.0
     for _ in range(1000):
-        status, actual = shm.cas_add(instance_id, endpoint_id, generation, expected, delta)
+        status, actual = shm.cas_add(instance_id, endpoint_id, slot_tag, expected, delta, slot=0)
         if status == STATUS_OK:
             return actual
         if status == STATUS_CHANGED:
@@ -279,23 +279,23 @@ def test_snapshot_v4_does_not_clobber_cas_tokens(lib):
     """Membership rewrite must not store stale caller tokens over a live pair."""
     shm = _single_entry_segment(lib, "clob")
     try:
-        assert shm.cas_add(1, 10, 0, 0.0, 11.0)[0] == STATUS_OK
+        assert shm.cas_add(1, 10, 1, 0.0, 11.0, slot=0)[0] == STATUS_OK
         shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
         assert shm.load_entry(0)["active_tokens"] == 11.0
-        status, _ = shm.cas_add(1, 10, 0, 11.0, float("nan"))
+        status, _ = shm.cas_add(1, 10, 1, 11.0, float("nan"), slot=0)
         assert status == STATUS_BAD_ARG
-        status, _ = shm.cas_add(1, 10, 0, 11.0, -1.0)
+        status, _ = shm.cas_add(1, 10, 1, 11.0, -1.0, slot=0)
         assert status == STATUS_BAD_ARG
         assert shm.load_entry(0)["active_tokens"] == 11.0
-        status, _ = shm.cas_sub_floor0(1, 10, 0, float("nan"))
+        status, _ = shm.cas_sub_floor0(1, 10, 1, float("nan"), slot=0)
         assert status == STATUS_BAD_ARG
         assert shm.load_entry(0)["active_tokens"] == 11.0
     finally:
         shm.close(unlink=True)
 
 
-def test_snapshot_v4_copies_tokens_when_pair_moves_slot(lib):
-    """Compaction that relocates a pair must copy current tokens, not the stale snapshot argument."""
+def test_snapshot_v4_rejects_live_migration(lib):
+    """Moving a live pair would lose writes and invalidate in-flight receipts."""
     shm = WorkloadShm.create_v4(_unique("mv"), 8, lib=lib)
     try:
         shm.write_snapshot_v4(
@@ -304,9 +304,11 @@ def test_snapshot_v4_copies_tokens_when_pair_moves_slot(lib):
                 (2, 20, ROLE_PREFILL, 0, FLAG_VALID, 0.0),
             ]
         )
-        assert shm.cas_add(2, 20, 0, 0.0, 7.0)[0] == STATUS_OK
-        shm.write_snapshot_v4([(2, 20, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
-        entry = shm.load_entry(0)
+        assert shm.cas_add(2, 20, 1, 0.0, 7.0, slot=1)[0] == STATUS_OK
+        with pytest.raises(NativeWorkloadShmError, match="BadArg"):
+            shm.write_snapshot_v4([(2, 20, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
+        assert shm.read_header()["sequence"] % 2 == 0
+        entry = shm.load_entry(1)
         assert entry["instance_id"] == 2
         assert entry["endpoint_id"] == 20
         assert entry["active_tokens"] == 7.0
@@ -318,10 +320,10 @@ def test_cas_add_ok_then_changed(lib):
     """expected match -> OK and value increments; stale expected -> CHANGED with fresh value, no add."""
     shm = _single_entry_segment(lib, "ok")
     try:
-        status, actual = shm.cas_add(1, 10, 0, expected=0.0, delta=3.0)
+        status, actual = shm.cas_add(1, 10, 1, expected=0.0, delta=3.0, slot=0)
         assert status == STATUS_OK
         assert actual == 3.0
-        status, actual = shm.cas_add(1, 10, 0, expected=0.0, delta=100.0)
+        status, actual = shm.cas_add(1, 10, 1, expected=0.0, delta=100.0, slot=0)
         assert status == STATUS_CHANGED
         assert actual == 3.0
     finally:
@@ -332,8 +334,8 @@ def test_cas_sub_floor0(lib):
     """Release path floors at 0 and never goes negative."""
     shm = _single_entry_segment(lib, "floor0")
     try:
-        assert shm.cas_add(1, 10, 0, 0.0, 5.0)[0] == STATUS_OK
-        status, actual = shm.cas_sub_floor0(1, 10, 0, 9.0)
+        assert shm.cas_add(1, 10, 1, 0.0, 5.0, slot=0)[0] == STATUS_OK
+        status, actual = shm.cas_sub_floor0(1, 10, 1, 9.0, slot=0)
         assert status == STATUS_OK
         assert actual == 0.0
     finally:
@@ -345,19 +347,19 @@ def test_total_requests_is_monotonic(lib):
     shm = _single_entry_segment(lib, "total")
     try:
         for _ in range(3):
-            assert shm.cas_add(1, 10, 0, 0.0, 1.0)[0] == STATUS_OK
+            assert shm.cas_add(1, 10, 1, 0.0, 1.0, slot=0)[0] == STATUS_OK
             # Release the tokens so the next allocation's expected matches again.
-            assert shm.cas_sub_floor0(1, 10, 0, 1.0)[0] == STATUS_OK
+            assert shm.cas_sub_floor0(1, 10, 1, 1.0, slot=0)[0] == STATUS_OK
             assert shm.load_entry(0)["request_count"] == 0
         assert shm.load_entry(0)["total_requests"] == 3
         # Release with no in-flight tokens: floors at 0, cumulative untouched.
-        assert shm.cas_sub_floor0(1, 10, 0, 1.0)[0] == STATUS_OK
+        assert shm.cas_sub_floor0(1, 10, 1, 1.0, slot=0)[0] == STATUS_BAD_ARG
         assert shm.load_entry(0)["total_requests"] == 3
     finally:
         shm.close(unlink=True)
 
 
-def test_snapshot_preserves_total_requests_across_refresh_and_moves(lib):
+def test_snapshot_preserves_total_requests_across_refresh_and_shrink(lib):
     """Membership refresh must not reset total_requests; a moved pair carries it; a
     removed-then-re-added pair restarts at 0 (per-endpoint lifetime semantics).
     """
@@ -369,8 +371,8 @@ def test_snapshot_preserves_total_requests_across_refresh_and_moves(lib):
                 (2, 20, ROLE_PREFILL, 0, FLAG_VALID, 0.0),
             ]
         )
-        assert shm.cas_add(1, 10, 0, 0.0, 1.0)[0] == STATUS_OK
-        assert shm.cas_add(2, 20, 0, 0.0, 1.0)[0] == STATUS_OK
+        assert shm.cas_add(1, 10, 1, 0.0, 1.0, slot=0)[0] == STATUS_OK
+        assert shm.cas_add(2, 20, 1, 0.0, 1.0, slot=1)[0] == STATUS_OK
         # Same-slot refresh: counters preserved.
         shm.write_snapshot_v4(
             [
@@ -380,7 +382,7 @@ def test_snapshot_preserves_total_requests_across_refresh_and_moves(lib):
         )
         assert shm.load_entry(0)["total_requests"] == 1
         assert shm.load_entry(1)["total_requests"] == 1
-        # Compaction moves (1,10) to slot 1: counters copied with the pair.
+        # Shrinking the suffix preserves the surviving slot.
         shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
         moved = shm.load_entry(0)
         assert (moved["instance_id"], moved["endpoint_id"]) == (1, 10)
@@ -395,20 +397,20 @@ def test_blocked_flag_is_final_gate(lib):
     shm = _single_entry_segment(lib, "blocked")
     try:
         assert shm.set_blocked(1, True) == 1
-        status, actual = shm.cas_add(1, 10, 0, 0.0, 1.0)
+        status, actual = shm.cas_add(1, 10, 1, 0.0, 1.0, slot=0)
         assert status == STATUS_BLOCKED
         assert actual == 0.0
         shm.set_blocked(1, False)
-        assert shm.cas_add(1, 10, 0, 0.0, 1.0)[0] == STATUS_OK
+        assert shm.cas_add(1, 10, 1, 0.0, 1.0, slot=0)[0] == STATUS_OK
     finally:
         shm.close(unlink=True)
 
 
-def test_generation_mismatch_is_slot_invalid(lib):
-    """A stale generation (slot reused) yields SLOT_INVALID, guarding against ABA."""
+def test_tag_mismatch_is_slot_invalid(lib):
+    """A stale physical tag (slot reused) yields SLOT_INVALID, guarding against ABA."""
     shm = _single_entry_segment(lib, "gen")
     try:
-        status, _ = shm.cas_add(1, 10, 1, 0.0, 1.0)
+        status, _ = shm.cas_add(1, 10, 2, 0.0, 1.0, slot=0)
         assert status == STATUS_SLOT_INVALID
     finally:
         shm.close(unlink=True)
@@ -418,14 +420,14 @@ def test_cas_add_until_ok_retries_on_changed(lib):
     """The CAS-expected retry helper converges even when the starting expected is stale."""
     shm = _single_entry_segment(lib, "retry")
     try:
-        shm.cas_add(1, 10, 0, 0.0, 7.0)
-        final = _cas_add_until_ok(shm, 1, 10, 0, 5.0)
+        shm.cas_add(1, 10, 1, 0.0, 7.0, slot=0)
+        final = _cas_add_until_ok(shm, 1, 10, 1, 5.0)
         assert final == 12.0
     finally:
         shm.close(unlink=True)
 
 
-def _cas_worker(name: str, instance_id: int, endpoint_id: int, generation: int, count: int) -> None:
+def _cas_worker(name: str, instance_id: int, endpoint_id: int, slot_tag: int, count: int) -> None:
     """Child process: attach the shared segment and CAS-add `count` times with retry-on-Changed."""
     # Spawned child has a fresh interpreter; re-import is required.
     from motor.coordinator.scheduler.runtime.workload_shm.native import (  # pylint: disable=reimported
@@ -440,7 +442,7 @@ def _cas_worker(name: str, instance_id: int, endpoint_id: int, generation: int, 
         for _ in range(count):
             expected = 0.0
             for _ in range(1000):
-                status, actual = shm.cas_add(instance_id, endpoint_id, generation, expected, 1.0)
+                status, actual = shm.cas_add(instance_id, endpoint_id, slot_tag, expected, 1.0, slot=0)
                 if status == _OK:
                     break
                 if status == _CHANGED:
@@ -462,13 +464,15 @@ def test_multiprocess_cas_conserves_total(lib):
     per_proc = 500
     try:
         shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, 0, 0.0)])
-        procs = [ctx.Process(target=_cas_worker, args=(name, 1, 10, 0, per_proc)) for _ in range(n_procs)]
+        procs = [ctx.Process(target=_cas_worker, args=(name, 1, 10, 1, per_proc)) for _ in range(n_procs)]
         for p in procs:
             p.start()
         for p in procs:
             p.join(timeout=120)
             assert p.exitcode == 0, f"worker exited with {p.exitcode}"
-        total = shm.load_entry(0)["active_tokens"]
+        row = shm.load_entry(0)
+        assert row["request_count"] == row["total_requests"] == n_procs * per_proc
+        total = row["active_tokens"]
         assert total == float(n_procs * per_proc)
     finally:
         shm.close(unlink=True)
@@ -476,7 +480,8 @@ def test_multiprocess_cas_conserves_total(lib):
 
 def test_load_entries_matches_per_slot_and_cas_uses_slot(lib):
     """One FFI refresh must equal N load_entry calls; cas_add with a stale slot is SLOT_INVALID."""
-    assert ctypes.sizeof(native._LoadedEntry) == 32
+    assert ctypes.sizeof(native._ScoreEntry) == 32
+    assert ctypes.sizeof(native._LoadedEntry) == 40
     shm = WorkloadShm.create_v4(_unique("batch"), 16, lib=lib)
     try:
         shm.write_snapshot_v4(
@@ -486,14 +491,19 @@ def test_load_entries_matches_per_slot_and_cas_uses_slot(lib):
             ]
         )
         batched = shm.load_entries(2)
+        assert shm.load_entries(2, metrics=False) == [
+            {key: value for key, value in row.items() if key != "total_requests"} for row in batched
+        ]
+        with pytest.raises(native.NativeWorkloadShmError, match="NoSpace"):
+            shm.load_entries(1, metrics=False)
         assert [row["slot"] for row in batched] == [0, 1]
         assert batched[0]["instance_id"] == 1
         assert batched[1]["instance_id"] == 2
         assert batched[0]["active_tokens"] == shm.load_entry(0)["active_tokens"]
-        status, actual = shm.cas_add(1, 10, 0, 0.0, 3.0, slot=0)
+        status, actual = shm.cas_add(1, 10, 1, 0.0, 3.0, slot=0)
         assert status == STATUS_OK
         assert actual == 3.0
-        status, _ = shm.cas_add(1, 10, 0, 3.0, 1.0, slot=1)
+        status, _ = shm.cas_add(1, 10, 1, 3.0, 1.0, slot=1)
         assert status == STATUS_SLOT_INVALID
     finally:
         shm.close(unlink=True)
@@ -511,5 +521,50 @@ def test_load_entries_scales_with_live_slot_count(lib, n_slots):
         assert loaded[0]["slot"] == 0
         assert loaded[-1]["slot"] == n_slots - 1
         assert loaded[-1]["instance_id"] == n_slots
+    finally:
+        shm.close(unlink=True)
+
+
+@pytest.mark.parametrize("retire", ["replace", "hole", "shrink"])
+def test_old_ticket_cannot_charge_or_debit_reused_slot(lib, retire):
+    """Reuse (including a same-ID return) cannot revive a previously scored zero or its receipt."""
+    shm = _single_entry_segment(lib, "reuse")
+    try:
+        tag = shm.load_entry(0)["slot_tag"]
+        if retire == "hole":
+            shm.write_snapshot_v4([(0, 0, 0, 0, 0, 0.0)])
+        elif retire == "shrink":
+            shm.write_snapshot_v4([])
+        shm.write_snapshot_v4([(2, 20, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
+        b = shm.load_entry(0)
+        assert b["slot_tag"] == tag + 1
+        assert shm.cas_add(1, 10, tag, 0, 40, slot=0)[0] == STATUS_SLOT_INVALID
+        assert shm.load_entry(0) == b
+        shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
+        assert shm.cas_add(1, 10, tag, 0, 40, slot=0)[0] == STATUS_SLOT_INVALID
+        assert shm.cas_add(1, 10, tag + 2, 0, 80.125, slot=0)[0] == STATUS_OK
+        before = shm.load_entry(0)
+        assert shm.cas_sub_floor0(1, 10, tag, 40, slot=0)[0] == STATUS_SLOT_INVALID
+        assert shm.load_entry(0) == before
+    finally:
+        shm.close(unlink=True)
+
+
+def test_count_guard_and_zero_load_are_atomic(lib):
+    """Equal tokens with a different count must reject a stale score without a rollback."""
+    shm = _single_entry_segment(lib, "guard")
+    try:
+        tag = shm.load_entry(0)["slot_tag"]
+        assert shm.cas_add(1, 10, tag, 0, 0, slot=0, expected_request_count=0) == (STATUS_OK, 0)
+        before = shm.load_entry(0)
+        assert before["request_count"] == before["total_requests"] == 1
+        assert shm.cas_add(1, 10, tag, 0, 40, slot=0, expected_request_count=0) == (STATUS_CHANGED, 0)
+        for bad in (True, -1, 2**32):
+            assert shm.cas_add(1, 10, tag, 0, 1, slot=0, expected_request_count=bad)[0] == STATUS_BAD_ARG
+        assert shm.load_entry(0) == before
+        shm.set_blocked(1, True)
+        assert shm.cas_sub_floor0(1, 10, tag, 0, slot=0)[0] == STATUS_OK
+        assert shm.load_entry(0)["request_count"] == 0
+        assert shm.load_entry(0)["total_requests"] == 1
     finally:
         shm.close(unlink=True)

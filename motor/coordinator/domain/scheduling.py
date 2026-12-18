@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from motor.common.resources.dispatch import is_decode_colocation_instance
 from motor.common.resources.endpoint import Endpoint, Workload, WorkloadAction
@@ -129,6 +129,24 @@ class ScheduledResource(BaseModel):
 
     instance: Instance | None = None
     endpoint: Endpoint | None = None
+
+
+@dataclass(frozen=True)
+class AllocationTicket:
+    """Identity and exact charge accepted by the native ledger."""
+
+    shm_epoch: str
+    instance_id: int
+    endpoint_id: int
+    slot_tag: int
+    slot: int
+    active_tokens: float
+
+
+class AllocatedWorkload(Workload):
+    """Worker-local receipt kept by RequestManager, never sent to engines."""
+
+    ticket: AllocationTicket = Field(exclude=True)
 
 
 @dataclass(frozen=True)

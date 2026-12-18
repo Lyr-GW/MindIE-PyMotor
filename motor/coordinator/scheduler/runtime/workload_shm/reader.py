@@ -9,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 """
-WorkloadSharedMemoryReader: Worker-side reader for schema-4 workload shared memory.
+WorkloadSharedMemoryReader: Worker-side reader for schema-7 workload shared memory.
 
 Attaches via the Rust .so (not CPython SharedMemory) so resource_tracker cannot unlink
 a live segment. Token values are atomic-loaded every scoring pass; membership seqlock
@@ -51,7 +51,7 @@ def _shm_role_to_pdrole(role: int) -> PDRole:
 
 
 class WorkloadSharedMemoryReader:
-    """Reads schema-4 workload data from shared memory. Used by Worker process."""
+    """Reads schema-7 workload data from shared memory. Used by Worker process."""
 
     def __init__(self, shm_name: str):
         self._shm_name = shm_name
@@ -71,12 +71,13 @@ class WorkloadSharedMemoryReader:
         return self._shm_name
 
     def entry_meta(self, instance_id: int, endpoint_id: int) -> dict[str, Any] | None:
-        """Last loaded schema-4 slot for (instance_id, endpoint_id), or None."""
+        """Last loaded schema-7 slot for (instance_id, endpoint_id), or None."""
         return self._meta.get((instance_id, endpoint_id))
 
     def attach(self) -> None:
         """Attach to existing shared memory via the Rust .so (no CPython resource_tracker)."""
         self._native = WorkloadShm.attach(self._shm_name)
+        self._meta = {}
 
     def detach(self) -> None:
         """Detach from shared memory without unlinking (Mgmt owns unlink)."""
@@ -92,7 +93,7 @@ class WorkloadSharedMemoryReader:
         """
         Atomic-load tokens and patch cache workload.
 
-        Returns (instance_version, heartbeat_stale). Always loads tokens (schema 4 multi-writer);
+        Returns (instance_version, heartbeat_stale). Always loads tokens (schema 7 multi-writer);
         membership seqlock retries reject a torn snapshot.
 
         Heartbeat is checked before the stable-snapshot loop: it is bumped by its own atomic store
@@ -152,7 +153,7 @@ class WorkloadSharedMemoryReader:
         if self._native is None:
             return []
         try:
-            return self._native.load_entries(entry_count)
+            return self._native.load_entries(entry_count, metrics=False)
         except NativeWorkloadShmError:
             return []
 
