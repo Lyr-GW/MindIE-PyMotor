@@ -47,7 +47,7 @@ from motor.coordinator.domain.cache_declaration import (
     create_cache_declaration_table_from_env,
 )
 from motor.coordinator.domain.request_workload import calculate_request_workload, get_request_token_length
-from motor.coordinator.domain.scheduling import AllocatedWorkload, AllocationTicket
+from motor.coordinator.domain.scheduling import AllocatedWorkload, AllocationTicket, DecodeAllocationContention
 from motor.coordinator.domain.scheduling_pin import (
     resolve_pinned_instance,
     select_endpoint_for_instance,
@@ -2622,6 +2622,16 @@ class AsyncSchedulerClient:
             if status == STATUS_OVERFLOW:
                 logger.error("Workload ledger full instance=%s endpoint=%s", *pair)
             if status == STATUS_CHANGED:
+                # Only a conflict on the last attempt warrants retrying an engine-bound
+                # decode. No candidate, BLOCKED and stale slots retain their normal handling.
+                if (
+                    _attempt + 1 == _MAX_CAS_ALLOCATE_ATTEMPTS
+                    and role == PDRole.ROLE_D
+                    and normalized_engine_type
+                    and migration_fallback_pin is None
+                ):
+                    obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
+                    raise DecodeAllocationContention("Decode allocation exhausted retries due to CAS contention")
                 if not pinned_target:
                     use_authoritative = True
                 continue

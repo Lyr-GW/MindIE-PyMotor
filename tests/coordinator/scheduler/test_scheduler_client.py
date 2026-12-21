@@ -24,7 +24,7 @@ from motor.common.resources.endpoint import Endpoint, Workload, EndpointStatus, 
 from motor.config.coordinator import CoordinatorConfig
 from motor.coordinator.domain import InstanceReadiness
 from motor.coordinator.domain.instance_manager import InstanceManager
-from motor.coordinator.domain.scheduling import UpdateWorkloadParams
+from motor.coordinator.domain.scheduling import DecodeAllocationContention, UpdateWorkloadParams
 from motor.coordinator.domain.scheduling_constraint import SchedulingConstraint
 from motor.coordinator.domain.agent_hint import PriorityControl, PriorityHint
 from motor.coordinator.models.request import RequestInfo
@@ -2661,6 +2661,35 @@ async def test_cache_failure_after_commit_keeps_original_release_ticket(native_l
         )
         row = writer.native.load_entry(0)
         assert (row["active_tokens"], row["request_count"], row["total_requests"]) == (0.0, 0, 1)
+    finally:
+        client._workload_reader.detach()
+        writer.release()
+
+
+@pytest.mark.asyncio
+async def test_engine_bound_decode_distinguishes_contention_from_no_match(native_lib, monkeypatch):
+    from motor.coordinator.scheduler.runtime import scheduler_client
+    from motor.coordinator.scheduler.runtime.workload_shm.native import STATUS_CHANGED
+
+    del native_lib
+    im = InstanceManager(CoordinatorConfig())
+    instance = _make_cas_instance(1, 10)
+    instance.role = PDRole.ROLE_D
+    instance.engine_type = "vllm"
+    await im.refresh_instances(EventType.ADD, [instance])
+    client, writer = await _client_with_shm(im, _cas_shm_name("busy"))
+    try:
+        await client._cache.replace_all(PDRole.ROLE_D, [instance])
+        req = RequestInfo(req_id="busy", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+        commit = Mock(return_value=(STATUS_CHANGED, 0.0))
+        monkeypatch.setattr(client._workload_reader.native, "cas_add", commit)
+        monkeypatch.setattr(scheduler_client, "_MAX_CAS_ALLOCATE_ATTEMPTS", 2)
+        with pytest.raises(DecodeAllocationContention):
+            await client.select_and_allocate(PDRole.ROLE_D, req, required_engine_type="vllm")
+        assert commit.call_count == 2
+        assert writer.native.load_entry(0)["request_count"] == 0
+        assert await client.select_and_allocate(PDRole.ROLE_D, req, required_engine_type="sglang") is None
+        assert commit.call_count == 2
     finally:
         client._workload_reader.detach()
         writer.release()

@@ -131,6 +131,10 @@ class ScheduledResource(BaseModel):
     endpoint: Endpoint | None = None
 
 
+class DecodeAllocationContention(RuntimeError):
+    """Engine-bound decode ran out of CAS attempts without committing a charge."""
+
+
 @dataclass(frozen=True)
 class AllocationTicket:
     """Identity and exact charge accepted by the native ledger."""
@@ -184,6 +188,7 @@ class SchedulingFacade(Protocol):
         Atomic: select instance + one workload allocation (ALLOCATION).
         When target_instance_id is set, pin to that instance (skip policy selection).
         Engine type and dispatch capability constraints filter eligible instances before selection.
+        Engine-bound decode raises DecodeAllocationContention on a final CAS conflict.
         Returns (instance, endpoint, allocation_workload). Caller records allocation_workload for release.
         """
         ...

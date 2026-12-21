@@ -400,7 +400,7 @@ CPython `multiprocessing.shared_memory` 在 attach 方进程退出时，resource
 
 `start_index = (n * client_index) // client_count` 的并列打破必须保留。
 
-重试上限：建议有界（例如 16 次）后仍 Changed 则 **继续重选直到成功或无候选**（现网 ALLOCATE 也不会因争用失败，只是排队）。不要退化为盲目 add。
+一次 `select_and_allocate` 最多尝试 64 轮。权威重选的候选日志使用 DEBUG，提交成功后保留 INFO 汇总。已绑定引擎的 Decode 若最后一轮仍返回 Changed，调度器报告 `DecodeAllocationContention`。Unified PD 等待 1 ms，保留原引擎和指定实例约束，仅重试一次 Decode 分配。再次耗尽时返回带竞争原因的 503。无匹配引擎时直接返回原有 503，不触发竞争退避。
 
 ### 6.4 同一 Worker 连续请求
 
