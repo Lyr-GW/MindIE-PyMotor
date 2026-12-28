@@ -10,7 +10,7 @@
 
 //! Stable integer status codes returned across the C ABI.
 //!
-//! The numbering matches `docs/zh/design/coordinator_scheduler_rust.md` §8.4. Schema-7 commit
+//! The numbering matches `docs/zh/design/coordinator_scheduler_rust.md`. Schema-7 commit
 //! returns Changed / Blocked / SlotInvalid on the allocate/release hot path.
 
 /// C ABI status code (`shm_status`).
