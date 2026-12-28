@@ -162,6 +162,9 @@ class WorkloadSharedMemoryOwner:
             return
         entries = _collect_entries_and_slot_map(self._im, self._max_entries)[0]
         existing = self._load_existing_pairs()
+        for pair, (_slot, gen, _flags) in existing.items():
+            if gen > self._generation.get(pair, -1):
+                self._generation[pair] = gen
         # A SET can replace the serving address without publishing an intervening
         # deletion. Track immutable routing identity, never mutable endpoint objects.
         identities = {
@@ -183,6 +186,10 @@ class WorkloadSharedMemoryOwner:
             if pair in live:
                 assignments[pair] = slot
                 used.add(slot)
+        for pair, (slot, _gen, _flags) in existing.items():
+            if pair in live and pair not in assignments and slot not in used:
+                assignments[pair] = slot
+                used.add(slot)
 
         for pair in live:
             if pair in assignments:
@@ -202,13 +209,17 @@ class WorkloadSharedMemoryOwner:
         for pair, slot in assignments.items():
             iid, eid = pair
             role, im_tokens = live[pair]
-            if pair in existing and self._identities.get(pair) == identities.get(pair):
-                gen, flags = existing[pair]
+            # Only compare routing identity for pairs already recorded by this owner;
+            # adopting an external native handle must preserve existing live slots.
+            identity_unchanged = pair not in self._identities or self._identities[pair] == identities.get(pair)
+            if pair in existing and identity_unchanged:
+                _existing_slot, gen, flags = existing[pair]
                 self._generation[pair] = gen
                 # Tokens are Worker-owned; native write_entry_v4 leaves them in place.
                 v4[slot] = (iid, eid, role, gen, flags | FLAG_VALID, 0.0)
             else:
-                gen = max(self._generation.get(pair, -1), existing.get(pair, (-1, 0))[0]) + 1
+                existing_gen = existing[pair][1] if pair in existing else -1
+                gen = max(self._generation.get(pair, -1), existing_gen) + 1
                 if gen >= 1 << 32:
                     raise OverflowError("Workload generation exhausted; recreate the segment")
                 self._generation[pair] = gen
@@ -224,9 +235,9 @@ class WorkloadSharedMemoryOwner:
         self._identities = identities
         self._recovery_blocked = recovery_blocked
 
-    def _load_existing_pairs(self) -> dict[tuple[int, int], tuple[int, int]]:
-        """Read current VALID slots: (iid, eid) -> (generation, flags)."""
-        out: dict[tuple[int, int], tuple[int, int]] = {}
+    def _load_existing_pairs(self) -> dict[tuple[int, int], tuple[int, int, int]]:
+        """Read current VALID slots: (iid, eid) -> (slot, generation, flags)."""
+        out: dict[tuple[int, int], tuple[int, int, int]] = {}
         if self._native is None:
             return out
         # A read error cannot establish retirement. Let the server retry the snapshot
@@ -238,6 +249,7 @@ class WorkloadSharedMemoryOwner:
             if not (int(entry.get("flags", 0)) & FLAG_VALID):
                 continue
             out[(int(entry["instance_id"]), int(entry["endpoint_id"]))] = (
+                slot,
                 int(entry["generation"]),
                 int(entry["flags"]),
             )

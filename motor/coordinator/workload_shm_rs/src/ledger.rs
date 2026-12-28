@@ -124,9 +124,11 @@ impl Slot {
     }
 
     pub fn score(&self) -> ScoreEntry {
+        // Load ledger with Acquire first (strict reverse of publish()'s Release store)
+        // so that observing a new generation guarantees seeing its ids and role_generation.
+        let word = self.ledger.load(Acquire);
         let ids = self.ids.load(Acquire);
         let meta = self.role_generation.load(Acquire);
-        let word = self.ledger.load(Acquire);
         let mut flags = 0;
         if word & VALID != 0 {
             flags |= layout::FLAG_VALID;
@@ -283,5 +285,44 @@ mod tests {
         assert_eq!(slot.score().slot_tag, 1);
         slot.ledger.store((TAG_MAX as u128) << 96, Release);
         assert!(!slot.can_publish(a));
+    }
+
+    #[test]
+    fn concurrent_publish_and_read_never_exposes_torn_valid_identity() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let slot = Arc::new(Slot::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_slot = Arc::clone(&slot);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for round in 1u32..=20_000 {
+                writer_slot.publish(Member {
+                    iid: round as i32,
+                    eid: (round * 10) as i32,
+                    role: (round % 4) as u8,
+                    generation: round,
+                    flags: layout::FLAG_VALID,
+                    seed: round as f64,
+                });
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        while !done.load(Ordering::Acquire) {
+            let entry = slot.read();
+            if entry.score.flags & layout::FLAG_VALID != 0 {
+                let round = entry.score.instance_id as u32;
+                assert_eq!(entry.score.endpoint_id, (round * 10) as i32);
+                assert_eq!(entry.score.role, (round % 4) as u8);
+                assert_eq!(entry.score.generation, round);
+                assert_eq!(entry.score.active_tokens, round as f64);
+                assert_eq!(entry.score.slot_tag, round);
+            }
+        }
+        writer.join().unwrap();
     }
 }

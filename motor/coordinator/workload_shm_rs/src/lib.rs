@@ -75,6 +75,7 @@ pub struct Segment {
     schema: u16,   // on-wire schema_version this segment carries
     name: Vec<u8>, // NUL-terminated POSIX name, for shm_unlink on close
     created: bool,
+    staging: bool,
     pending: Vec<Member>,
 }
 
@@ -160,16 +161,18 @@ impl Segment {
 
     fn snapshot_begin(&mut self) {
         self.pending.clear();
-        self.begin_write();
+        self.staging = true;
     }
 
     fn snapshot_commit(&mut self, entry_count: u32, bump_instance_version: bool) -> ShmStatus {
-        // Validate the complete plan before mutating even the first slot.
-        // A failed publish leaves the previous membership and all receipts intact.
+        // Validate the complete plan before raising the seqlock or mutating even the first slot.
+        // A failed publish leaves the previous membership, seqlock and all receipts intact.
         if let Err(status) = self.validate_plan(entry_count) {
-            self.end_write();
+            self.pending.clear();
+            self.staging = false;
             return status;
         }
+        self.begin_write();
         for (index, member) in self.pending.iter().enumerate() {
             self.slot(index as u32).publish(*member);
         }
@@ -185,6 +188,8 @@ impl Segment {
             *s = s.wrapping_add(1);
         }
         self.end_write();
+        self.pending.clear();
+        self.staging = false;
         error::OK
     }
 
@@ -433,6 +438,7 @@ unsafe fn create_segment(name: *const c_char, max_entries: u32, out_handle: *mut
         schema: SCHEMA_VERSION,
         name: cn,
         created: true,
+        staging: false,
         pending: Vec::new(),
     };
     use std::io::Read;
@@ -550,6 +556,7 @@ pub unsafe extern "C" fn mindie_wl_attach(name: *const c_char, out_handle: *mut 
         schema,
         name: cn,
         created: false,
+        staging: false,
         pending: Vec::new(),
     };
     *out_handle = boxed_handle(seg);
@@ -610,7 +617,7 @@ pub unsafe extern "C" fn mindie_wl_snapshot_commit(
     bump_instance_version: c_int,
 ) -> ShmStatus {
     match seg_mut(handle) {
-        Some(seg) if !seg.created || seg.sequence % 2 == 0 => error::BAD_ARG,
+        Some(seg) if !seg.created || !seg.staging => error::BAD_ARG,
         Some(seg) => seg.snapshot_commit(entry_count, bump_instance_version != 0),
         None => error::NOT_ATTACHED,
     }
@@ -694,11 +701,12 @@ pub unsafe extern "C" fn mindie_wl_snapshot_write_entry_v4(
     let Some(seg) = seg_mut(handle) else {
         return error::NOT_ATTACHED;
     };
-    if !seg.created || seg.sequence % 2 == 0 || seg.pending.len() != slot as usize {
+    if !seg.created || !seg.staging || seg.pending.len() != slot as usize {
         return error::BAD_ARG;
     }
     if slot >= seg.max_entries {
-        seg.end_write();
+        seg.pending.clear();
+        seg.staging = false;
         return error::NO_SPACE;
     }
     seg.pending.push(Member {
@@ -945,18 +953,110 @@ mod tests {
         unsafe {
             let mut h: u64 = 0;
             assert_eq!(mindie_wl_create_v7(cn.as_ptr(), 4, &mut h), error::OK);
-            assert_eq!(mindie_wl_snapshot_begin(h), error::OK);
-            let seq = seg(h)
-                .unwrap()
-                .atomic_i64(layout::OFF_SEQUENCE)
-                .load(Ordering::Acquire);
+            let s = seg_mut(h).unwrap();
+            s.begin_write();
+            let seq = s.atomic_i64(layout::OFF_SEQUENCE).load(Ordering::Acquire);
             assert_eq!(seq % 2, 1, "sequence must be odd mid-write");
-            assert_eq!(mindie_wl_snapshot_commit(h, 0, 0), error::OK);
-            let seq2 = seg(h)
+            s.end_write();
+            let seq2 = s.atomic_i64(layout::OFF_SEQUENCE).load(Ordering::Acquire);
+            assert_eq!(seq2 % 2, 0, "sequence must be even after end_write");
+            assert_eq!(mindie_wl_close(h, 1), error::OK);
+        }
+    }
+
+    #[test]
+    fn staging_and_failed_snapshot_do_not_perturb_seqlock() {
+        unsafe {
+            let (h, _cn) = v4_single_entry("stage_seq");
+            let before = seg(h)
                 .unwrap()
                 .atomic_i64(layout::OFF_SEQUENCE)
                 .load(Ordering::Acquire);
-            assert_eq!(seq2 % 2, 0, "sequence must be even after commit");
+            assert_eq!(before % 2, 0);
+
+            // Staging alone (or a Python exception before commit) must never leave sequence odd.
+            assert_eq!(mindie_wl_snapshot_begin(h), error::OK);
+            assert_eq!(
+                seg(h)
+                    .unwrap()
+                    .atomic_i64(layout::OFF_SEQUENCE)
+                    .load(Ordering::Acquire),
+                before
+            );
+
+            // Non-contiguous slot fails with BAD_ARG without perturbing the seqlock.
+            assert_eq!(
+                mindie_wl_snapshot_write_entry_v4(
+                    h,
+                    2,
+                    1,
+                    10,
+                    layout::ROLE_PREFILL,
+                    0,
+                    layout::FLAG_VALID,
+                    0.0
+                ),
+                error::BAD_ARG
+            );
+            assert_eq!(
+                seg(h)
+                    .unwrap()
+                    .atomic_i64(layout::OFF_SEQUENCE)
+                    .load(Ordering::Acquire),
+                before
+            );
+
+            // A failing validate_plan (live migration) must also leave the seqlock untouched.
+            assert_eq!(mindie_wl_snapshot_begin(h), error::OK);
+            assert_eq!(
+                mindie_wl_snapshot_write_entry_v4(h, 0, 0, 0, 0, 0, 0, 0.0),
+                error::OK
+            );
+            assert_eq!(
+                mindie_wl_snapshot_write_entry_v4(
+                    h,
+                    1,
+                    1,
+                    10,
+                    layout::ROLE_PREFILL,
+                    0,
+                    layout::FLAG_VALID,
+                    0.0
+                ),
+                error::OK
+            );
+            assert_eq!(mindie_wl_snapshot_commit(h, 2, 1), error::BAD_ARG);
+            assert_eq!(
+                seg(h)
+                    .unwrap()
+                    .atomic_i64(layout::OFF_SEQUENCE)
+                    .load(Ordering::Acquire),
+                before
+            );
+
+            // A valid commit advances the seqlock by 2 (odd during publish, even after).
+            assert_eq!(mindie_wl_snapshot_begin(h), error::OK);
+            assert_eq!(
+                mindie_wl_snapshot_write_entry_v4(
+                    h,
+                    0,
+                    1,
+                    10,
+                    layout::ROLE_PREFILL,
+                    0,
+                    layout::FLAG_VALID,
+                    0.0
+                ),
+                error::OK
+            );
+            assert_eq!(mindie_wl_snapshot_commit(h, 1, 1), error::OK);
+            assert_eq!(
+                seg(h)
+                    .unwrap()
+                    .atomic_i64(layout::OFF_SEQUENCE)
+                    .load(Ordering::Acquire),
+                before + 2
+            );
             assert_eq!(mindie_wl_close(h, 1), error::OK);
         }
     }

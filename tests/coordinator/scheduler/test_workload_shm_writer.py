@@ -390,3 +390,46 @@ async def test_read_endpoint_workload_total_requests_survives_snapshot_refresh(n
         assert writer.read_endpoint_workload() == {(1, 10): (5.0, 1, 1)}
     finally:
         writer.release()
+
+
+@pytest.mark.asyncio
+async def test_writer_adopting_external_native_preserves_live_slots_and_load(native_lib):
+    """Constructing an owner over an existing native handle must not reset live slots on first snapshot."""
+    del native_lib
+    config = CoordinatorConfig()
+    im = InstanceManager(config)
+    first = _make_real_instance(1, 10, 0.0)
+    second = _make_real_instance(2, 20, 0.0)
+    await im.refresh_instances(EventType.ADD, [first, second])
+    name = _unique("adopt")
+    original = WorkloadSharedMemoryOwner(im, max_entries=8, shm_name=name)
+    try:
+        original.write_snapshot()
+        # Retire slot 0 so (2, 20) lives at non-zero slot 1 with an active charge.
+        await im.refresh_instances(EventType.DEL, [first])
+        original.write_snapshot()
+        before = original.native.load_entry(1)
+        assert (before["instance_id"], before["endpoint_id"]) == (2, 20)
+        status, actual = original.native.cas_add(2, 20, int(before["slot_tag"]), 0.0, 25.0, slot=1)
+        assert status == STATUS_OK
+        assert actual == 25.0
+
+        adopted = WorkloadSharedMemoryOwner(im, max_entries=8, native=original.native)
+        adopted.write_snapshot()
+        after = original.native.load_entry(1)
+        assert (after["instance_id"], after["endpoint_id"]) == (2, 20)
+        assert after["generation"] == before["generation"]
+        assert after["slot_tag"] == before["slot_tag"]
+        assert (after["active_tokens"], after["request_count"], after["total_requests"]) == (25.0, 1, 1)
+
+        # Once adopted, a subsequent in-place SET address replacement still advances generation.
+        replacement = _make_real_instance(2, 20, 0.0)
+        replacement.get_all_endpoints(True)[0].ip = "10.0.0.99"
+        await im.refresh_instances(EventType.SET, [replacement])
+        adopted.write_snapshot()
+        replaced = original.native.load_entry(1)
+        assert replaced["generation"] == before["generation"] + 1
+        assert replaced["slot_tag"] == before["slot_tag"] + 1
+        assert (replaced["active_tokens"], replaced["request_count"], replaced["total_requests"]) == (0.0, 0, 0)
+    finally:
+        original.release()

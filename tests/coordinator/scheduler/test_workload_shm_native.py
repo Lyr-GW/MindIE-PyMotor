@@ -120,18 +120,17 @@ def test_native_writer_roundtrips_to_python_reader(lib):
 
 
 def test_native_odd_sequence_is_rejected_then_accepted(lib):
-    """A begun-but-not-committed snapshot (odd seqlock) is refused; commit makes it readable."""
+    """A mid-commit odd seqlock is refused by readers; a subsequent commit makes it readable."""
     name = _unique("od")
     shm = WorkloadShm.create_v4(name, 8, lib=lib)
     try:
-        shm.snapshot_begin()
+        _poke_sequence(name, 1)
         assert shm.read_header()["sequence"] % 2 == 1
 
         (instance_version, stale), cache = _read_with_python(name)
         assert instance_version is None
         assert cache.patched == {}
 
-        shm.snapshot_commit(0, bump_instance_version=False)
         shm.write_snapshot_v4(
             [(1, 10, pdrole_to_shm_role(PDRole.ROLE_P), 0, FLAG_VALID, 5.0)],
             bump_instance_version=True,
@@ -145,8 +144,54 @@ def test_native_odd_sequence_is_rejected_then_accepted(lib):
         shm.close(unlink=True)
 
 
+def test_staging_and_failed_snapshot_do_not_leave_sequence_odd(lib):
+    """Staging entries or failing pre-commit validation must never block readers with an odd seqlock."""
+    name = _unique("stg")
+    shm = WorkloadShm.create_v4(name, 8, lib=lib)
+    try:
+        shm.write_snapshot_v4([(1, 10, pdrole_to_shm_role(PDRole.ROLE_P), 0, FLAG_VALID, 5.0)])
+        seq_before = shm.read_header()["sequence"]
+        assert seq_before % 2 == 0
+
+        # Calling snapshot_begin without committing must leave sequence even and readable.
+        shm.snapshot_begin()
+        assert shm.read_header()["sequence"] == seq_before
+        (instance_version, stale), cache = _read_with_python(name)
+        assert instance_version == 1
+        assert stale is False
+        assert cache.patched == {(1, 10): (PDRole.ROLE_P, 5.0)}
+
+        # Non-contiguous slot fails with BadArg and must leave sequence unchanged.
+        status = lib.mindie_wl_snapshot_write_entry_v4(
+            shm._handle, 2, 1, 10, pdrole_to_shm_role(PDRole.ROLE_P), 0, FLAG_VALID, 0.0
+        )
+        assert status == STATUS_BAD_ARG
+        assert shm.read_header()["sequence"] == seq_before
+
+        # A Python exception midway through staging must also leave sequence even and readable.
+        with pytest.raises(ValueError):
+            shm.write_snapshot_v4([(1, 10, pdrole_to_shm_role(PDRole.ROLE_P), 0, FLAG_VALID, "not-a-float")])  # type: ignore[list-item]
+        assert shm.read_header()["sequence"] == seq_before
+        (instance_version2, stale2), cache2 = _read_with_python(name)
+        assert instance_version2 == 1
+        assert stale2 is False
+        assert cache2.patched == {(1, 10): (PDRole.ROLE_P, 5.0)}
+
+        # Failed validate_plan (live migration) must leave sequence completely untouched.
+        with pytest.raises(NativeWorkloadShmError, match="BadArg"):
+            shm.write_snapshot_v4(
+                [
+                    (0, 0, 0, 0, 0, 0.0),
+                    (1, 10, pdrole_to_shm_role(PDRole.ROLE_P), 0, FLAG_VALID, 0.0),
+                ]
+            )
+        assert shm.read_header()["sequence"] == seq_before
+    finally:
+        shm.close(unlink=True)
+
+
 def test_heartbeat_stale_detected_even_when_sequence_stuck_odd(lib):
-    """Staleness must be detectable even while sequence is stuck odd (writer crashed mid-snapshot,
+    """Staleness must be detectable even while sequence is stuck odd (writer crashed mid-commit,
     entries permanently unreadable).
     """
     from motor.coordinator.scheduler.runtime.workload_shm.layout import HEARTBEAT_STALE_SEC
@@ -164,8 +209,8 @@ def test_heartbeat_stale_detected_even_when_sequence_stuck_odd(lib):
         # Simulate elapsed time past the staleness threshold with no new heartbeat in between.
         reader._last_heartbeat_time -= HEARTBEAT_STALE_SEC + 1.0
 
-        # Writer begins a snapshot and never commits: sequence is stuck odd, entries unreadable.
-        shm.snapshot_begin()
+        # Simulate writer crashing mid-commit with sequence stuck odd: entries unreadable.
+        _poke_sequence(name, shm.read_header()["sequence"] + 1)
         assert shm.read_header()["sequence"] % 2 == 1
 
         instance_version2, stale2 = reader.read_and_patch_cache(cache)
@@ -213,6 +258,26 @@ def _poke_schema_version(name: str, schema: int) -> None:
         mm = mmap.mmap(fd, 8)
         try:
             mm[4:6] = schema.to_bytes(2, "little")
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+
+def _poke_sequence(name: str, sequence: int) -> None:
+    """Overwrite header sequence (offset 8, little-endian i64) on a live POSIX SHM."""
+    libc = ctypes.CDLL(None)
+    shm_open = libc.shm_open
+    shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+    shm_open.restype = ctypes.c_int
+    posix_name = name if name.startswith("/") else f"/{name}"
+    fd = shm_open(posix_name.encode("utf-8"), os.O_RDWR, 0o600)
+    if fd < 0:
+        raise OSError("shm_open failed while poking sequence")
+    try:
+        mm = mmap.mmap(fd, 16)
+        try:
+            mm[8:16] = sequence.to_bytes(8, "little", signed=True)
         finally:
             mm.close()
     finally:

@@ -303,11 +303,11 @@ class WorkloadShm:
         return cls(lib, handle.value, created=False, name=name)
 
     def snapshot_begin(self) -> None:
-        """Mark the segment writer-in-progress (odd seqlock)."""
+        """Start staging a membership snapshot in the writer-private buffer."""
         _check(self._lib.mindie_wl_snapshot_begin(self._handle), "snapshot_begin")
 
     def snapshot_commit(self, entry_count: int, bump_instance_version: bool = True) -> None:
-        """Publish the snapshot (even seqlock) with ``entry_count`` valid slots."""
+        """Validate, raise the seqlock, publish ``entry_count`` slots, and release the seqlock."""
         _check(
             self._lib.mindie_wl_snapshot_commit(self._handle, int(entry_count), 1 if bump_instance_version else 0),
             "snapshot_commit",
