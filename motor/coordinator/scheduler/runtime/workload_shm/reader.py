@@ -22,6 +22,7 @@ from typing import Any
 from motor.common.resources.instance import PDRole
 from motor.common.logger import get_logger
 from motor.coordinator.scheduler.runtime.workload_shm.layout import (
+    DEFAULT_WORKLOAD_SHM_MAX_ENTRIES,
     HEARTBEAT_STALE_SEC,
     SCHEMA_VERSION,
     FLAG_VALID,
@@ -101,6 +102,7 @@ class WorkloadSharedMemoryReader:
         """
         if self._native is None:
             return (None, False)
+        heartbeat_stale = False
         try:
             header = self._native.read_header()
             if not self._is_valid_header(header):
@@ -114,13 +116,16 @@ class WorkloadSharedMemoryReader:
                 sequence = int(header["sequence"])
                 if sequence % 2 == 1:
                     continue
-                entries = self._load_entries(int(header["entry_count"]))
+                entry_count = int(header["entry_count"])
+                entries = self._load_entries(entry_count)
+                if entries is None or len(entries) != entry_count:
+                    continue
                 header_after = self._native.read_header()
                 if (
                     int(header_after.get("schema_version", -1)) == SCHEMA_VERSION
                     and int(header_after["sequence"]) == sequence
                     and int(header_after["sequence"]) % 2 == 0
-                    and int(header_after["entry_count"]) == int(header["entry_count"])
+                    and int(header_after["entry_count"]) == entry_count
                     and int(header_after["instance_version"]) == int(header["instance_version"])
                 ):
                     snapshot = (header_after, entries)
@@ -132,7 +137,7 @@ class WorkloadSharedMemoryReader:
             return (int(header["instance_version"]), heartbeat_stale)
         except Exception as e:
             logger.debug("WorkloadSharedMemoryReader read error: %s", e)
-            return (None, False)
+            return (None, heartbeat_stale)
 
     def _is_valid_header(self, header: dict[str, int]) -> bool:
         """Validate shm header before reading entries."""
@@ -145,17 +150,17 @@ class WorkloadSharedMemoryReader:
             )
             return False
         entry_count = int(header.get("entry_count", -1))
-        if entry_count < 0:
+        if entry_count < 0 or entry_count > DEFAULT_WORKLOAD_SHM_MAX_ENTRIES:
             return False
         return True
 
-    def _load_entries(self, entry_count: int) -> list[dict[str, Any]]:
+    def _load_entries(self, entry_count: int) -> list[dict[str, Any]] | None:
         if self._native is None:
-            return []
+            return None
         try:
             return self._native.load_entries(entry_count, metrics=False)
         except NativeWorkloadShmError:
-            return []
+            return None
 
     def _update_heartbeat_and_check_stale(self, heartbeat_sequence: int) -> bool:
         """Track heartbeat changes and return whether the writer appears stale."""

@@ -11,7 +11,7 @@
 """
 Shared memory layout for workload data.
 Schema 7, little-endian. The seqlock protects membership snapshots.
-Only use the pack/unpack helpers on private buffers. Live words require native atomic access.
+The header pack/unpack helpers operate on private buffers. Live words require native atomic access.
 """
 
 import struct
@@ -44,8 +44,6 @@ HEARTBEAT_STALE_SEC = 5.0  # If heartbeat unchanged for this long, Infer treats 
 
 # Metadata, tagged ledger, tagged stats and 16 bytes of padding.
 ENTRY_SIZE = 64
-ENTRY_FMT = "<iiB3xIdIIQI4x16x"
-TAG_MASK = (1 << 30) - 1
 
 # Entry flag bits (must match workload_shm_rs/src/layout.rs).
 FLAG_BLOCKED = 0b0000_0001
@@ -53,21 +51,6 @@ FLAG_VALID = 0b0000_0010
 
 # Max number of (instance, endpoint) workload entries in shared memory. Not user-configurable.
 DEFAULT_WORKLOAD_SHM_MAX_ENTRIES = 10240
-
-
-@dataclass(frozen=True)
-class WorkloadShmEntry:
-    """Single workload entry (64 bytes). Used by pack_entry/unpack_entry and writer."""
-
-    instance_id: int
-    endpoint_id: int
-    role: int
-    active_tokens: float
-    flags: int = 0
-    generation: int = 0
-    request_count: int = 0
-    total_requests: int = 0
-    slot_tag: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,43 +124,6 @@ def unpack_header(buf: memoryview) -> WorkloadShmHeader:
         decode_sequence=t[9],
         hybrid_sequence=t[10],
         epoch=int.from_bytes(t[11], "little"),
-    )
-
-
-def pack_entry(entry: WorkloadShmEntry) -> bytes:
-    """Pack single entry into 64 bytes."""
-    if not 0 <= entry.slot_tag <= TAG_MASK:
-        raise ValueError("slot_tag outside uint30 range")
-    return struct.pack(
-        ENTRY_FMT,
-        entry.instance_id,
-        entry.endpoint_id,
-        entry.role,
-        entry.generation,
-        entry.active_tokens,
-        entry.request_count,
-        (entry.flags << 30) | entry.slot_tag,
-        entry.total_requests,
-        entry.slot_tag,
-    )
-
-
-def unpack_entry(buf: memoryview, slot: int) -> WorkloadShmEntry:
-    """Unpack entry at slot. Returns WorkloadShmEntry."""
-    offset = HEADER_SIZE + slot * ENTRY_SIZE
-    if offset + ENTRY_SIZE > len(buf):
-        raise ValueError(f"Entry slot {slot} out of range")
-    t = struct.unpack(ENTRY_FMT, buf[offset : offset + ENTRY_SIZE])
-    return WorkloadShmEntry(
-        instance_id=t[0],
-        endpoint_id=t[1],
-        role=t[2],
-        flags=t[6] >> 30,
-        generation=t[3],
-        request_count=t[5],
-        active_tokens=t[4],
-        total_requests=t[7],
-        slot_tag=t[6] & TAG_MASK,
     )
 
 

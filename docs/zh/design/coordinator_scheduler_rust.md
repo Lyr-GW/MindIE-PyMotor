@@ -62,7 +62,7 @@ t3     C · tag 3      A · tag 102 · tokens 0       D · tag 8
                        └─ 旧 A 的释放凭据失效，不会跨代误扣
 ```
 
-**Header（128 B，小端）**：共享段总长为 `128 + 64 × max_entries` 字节（默认 `10240` 槽）。
+**Header（128 B，小端）**：共享段总长为 `128 + 64 × max_entries` 字节；产品固定上限为 `10240` 槽，创建端和 Python 绑定端都会在分配前拒绝 `0` 或超限容量。
 
 | 字节偏移 | 大小 | 字段 | 说明 |
 |---|---|---|---|
@@ -115,6 +115,7 @@ snapshot_commit()      -> 1) validate_plan() 校验容量、暂存条目数、�
 ```
 
 将 `begin_write()` 推迟到 `validate_plan()` 通过之后，既缩短 seqlock 持奇窗口，也避免不连续写入或 Python 异常导致 seqlock 滞留奇数、阻塞 Worker 读取。
+Worker 在 ctypes 行数组分配前再次检查头部 `entry_count` 不超过 `10240`，并要求稳定 seqlock 两次采样间返回的行数与头部计数一致；读取故障或计数不一致会重试，耗尽后保留上次有效的 slot 元数据、workload 和心跳陈旧判断，不把故障当成合法空快照。
 
 **固定槽位、原地换址与热接管**：
 
@@ -229,7 +230,7 @@ release（正常结束 / PD 分阶段释放 / 回滚 / 残留清理）:
 | `motor/coordinator/workload_shm_rs/src/lib.rs` | POSIX SHM 管理、延迟 seqlock 快照与 C ABI 导出 |
 | `motor/coordinator/workload_shm_rs/src/layout.rs` | Schema 7 Header/Slot 偏移、对齐与标志常量 |
 | `motor/coordinator/workload_shm_rs/src/error.rs` | C ABI 状态码定义 |
-| `motor/coordinator/scheduler/runtime/workload_shm/layout.py` | Python 侧 Schema 7 布局常量与离线编解码辅助 |
+| `motor/coordinator/scheduler/runtime/workload_shm/layout.py` | Python 侧 Schema 7 头/槽位常量与头部离线编解码辅助 |
 | `motor/coordinator/scheduler/runtime/workload_shm/native.py` | `ctypes` 绑定与 `WorkloadShm` 类 |
 | `motor/coordinator/scheduler/runtime/workload_shm/writer.py` | Mgmt 写端、路由四元组换址检测与外部 `native` 接管 |
 | `motor/coordinator/scheduler/runtime/workload_shm/reader.py` | Worker 读端与心跳陈旧检测 |

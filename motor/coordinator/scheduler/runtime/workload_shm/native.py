@@ -256,6 +256,15 @@ def _valid_slot(slot: int, tag: int) -> bool:
     return _unsigned(slot, 32) and _unsigned(tag, 30) and tag != 0
 
 
+def _validate_max_entries(max_entries: int) -> int:
+    """Validate the fixed product capacity before crossing the uint32 C ABI."""
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int):
+        raise ValueError("max_entries must be an integer")
+    if not 0 < max_entries <= DEFAULT_WORKLOAD_SHM_MAX_ENTRIES:
+        raise ValueError("max_entries must be between 1 and %d" % DEFAULT_WORKLOAD_SHM_MAX_ENTRIES)
+    return max_entries
+
+
 class WorkloadShm:
     """Thin OO wrapper over the C ABI. One instance owns one handle."""
 
@@ -286,6 +295,7 @@ class WorkloadShm:
         lib: ctypes.CDLL | None = None,
     ) -> "WorkloadShm":
         """Create and own a new schema-7 (F128) segment."""
+        max_entries = _validate_max_entries(max_entries)
         lib = lib or load_native_library()
         handle = ctypes.c_uint64(0)
         _check(
@@ -415,7 +425,12 @@ class WorkloadShm:
 
     def load_entries(self, entry_count: int, *, metrics: bool = True) -> list[dict[str, Any]]:
         """Preserve physical indices across holes. Scoring never loads the stats word."""
-        cap = max(int(entry_count), 0)
+        try:
+            cap = int(entry_count)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise NativeWorkloadShmError("load_entries received a non-integer entry count") from exc
+        if cap < 0 or cap > DEFAULT_WORKLOAD_SHM_MAX_ENTRIES:
+            raise NativeWorkloadShmError("load_entries entry count outside product capacity: %s" % entry_count)
         if not cap:
             return []
         row = _LoadedEntry if metrics else _ScoreEntry

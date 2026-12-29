@@ -336,6 +336,29 @@ async def test_writer_snapshot_preserves_cas_tokens(native_lib):
 
 
 @pytest.mark.asyncio
+async def test_writer_generation_exhaustion_preserves_last_snapshot(native_lib):
+    """Generation exhaustion fails before publish, leaving the previous native snapshot intact."""
+    del native_lib
+    im = InstanceManager(CoordinatorConfig())
+    await im.refresh_instances(EventType.ADD, [_make_real_instance(1, 10, 0.0)])
+    name = _unique("genmax")
+    writer = WorkloadSharedMemoryOwner(im, max_entries=8, shm_name=name)
+    try:
+        writer.write_snapshot()
+        before = writer.native.load_entry(0)
+        writer._generation[(1, 10)] = (1 << 32) - 1
+
+        replacement = _make_real_instance(1, 10, 0.0)
+        replacement.get_all_endpoints(True)[0].ip = "10.0.0.99"
+        await im.refresh_instances(EventType.SET, [replacement])
+        with pytest.raises(OverflowError, match="generation exhausted"):
+            writer.write_snapshot()
+        assert writer.native.load_entry(0) == before
+    finally:
+        writer.release()
+
+
+@pytest.mark.asyncio
 async def test_read_endpoint_workload_returns_cas_updated_tokens_and_request_count(native_lib):
     """read_endpoint_workload 必须返回 Infer Worker CAS 更新后的实时 token、在途与累计请求数。"""
     del native_lib

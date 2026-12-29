@@ -23,7 +23,14 @@ import pytest
 
 from motor.common.resources.instance import PDRole
 from motor.coordinator.scheduler.runtime.workload_shm import native
-from motor.coordinator.scheduler.runtime.workload_shm.layout import FLAG_VALID, ROLE_PREFILL, SCHEMA_VERSION
+from motor.coordinator.scheduler.runtime.workload_shm.layout import (
+    DEFAULT_WORKLOAD_SHM_MAX_ENTRIES,
+    ENTRY_SIZE,
+    FLAG_VALID,
+    HEADER_SIZE,
+    ROLE_PREFILL,
+    SCHEMA_VERSION,
+)
 from motor.coordinator.scheduler.runtime.workload_shm.native import (
     MIN_ABI_VERSION,
     STATUS_BAD_ARG,
@@ -86,6 +93,23 @@ def test_native_reports_abi(lib):
         shm.close(unlink=True)
 
 
+@pytest.mark.parametrize("max_entries", [0, DEFAULT_WORKLOAD_SHM_MAX_ENTRIES + 1, 1 << 32])
+def test_native_create_rejects_invalid_capacity_before_ffi_conversion(lib, max_entries):
+    """The Python boundary rejects zero and over-capacity values without uint32 wrapping."""
+    with pytest.raises(ValueError, match="max_entries"):
+        WorkloadShm.create_v4(_unique("cap"), max_entries, lib=lib)
+
+
+def test_native_load_entries_rejects_over_capacity_before_allocation(lib):
+    """A corrupt header count cannot turn into a giant ctypes row array."""
+    shm = WorkloadShm.create_v4(_unique("rows"), 4, lib=lib)
+    try:
+        with pytest.raises(NativeWorkloadShmError, match="outside product capacity"):
+            shm.load_entries(DEFAULT_WORKLOAD_SHM_MAX_ENTRIES + 1)
+    finally:
+        shm.close(unlink=True)
+
+
 def test_native_writer_roundtrips_to_python_reader(lib):
     """Rust schema-7 snapshot -> production Python reader."""
     name = _unique("rt")
@@ -117,6 +141,96 @@ def test_native_writer_roundtrips_to_python_reader(lib):
             (2, 20): (PDRole.ROLE_P, 9.0),
         }
     finally:
+        shm.close(unlink=True)
+
+
+def test_reader_retries_transient_load_failure(lib, monkeypatch):
+    """A transient ctypes read failure is retried and never published as an empty snapshot."""
+    name = _unique("trf")
+    shm = WorkloadShm.create_v4(name, 8, lib=lib)
+    reader = WorkloadSharedMemoryReader(name)
+    try:
+        shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 5.0)])
+        reader.attach()
+        cache = _FakeCache()
+        assert reader.read_and_patch_cache(cache) == (1, False)
+        original = reader.native.load_entries
+        attempts = 0
+
+        def flaky_load(entry_count, *, metrics=True):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise NativeWorkloadShmError("transient load failure")
+            return original(entry_count, metrics=metrics)
+
+        monkeypatch.setattr(reader.native, "load_entries", flaky_load)
+        assert reader.read_and_patch_cache(cache) == (1, False)
+        assert attempts == 2
+        assert cache.patched == {(1, 10): (PDRole.ROLE_P, 5.0)}
+    finally:
+        reader.detach()
+        shm.close(unlink=True)
+
+
+def test_reader_preserves_previous_snapshot_after_permanent_load_failure(lib, monkeypatch):
+    """Exhausted load retries retain prior slot metadata/workload and heartbeat state."""
+    name = _unique("prf")
+    shm = WorkloadShm.create_v4(name, 8, lib=lib)
+    reader = WorkloadSharedMemoryReader(name)
+    try:
+        shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 5.0)])
+        reader.attach()
+        cache = _FakeCache()
+        assert reader.read_and_patch_cache(cache) == (1, False)
+        previous_meta = reader.entry_meta(1, 10).copy()
+
+        def failed_load(_entry_count, *, metrics=True):
+            del metrics
+            raise NativeWorkloadShmError("permanent load failure")
+
+        monkeypatch.setattr(reader.native, "load_entries", failed_load)
+        assert reader.read_and_patch_cache(cache) == (None, False)
+        assert cache.patched == {(1, 10): (PDRole.ROLE_P, 5.0)}
+        assert reader.entry_meta(1, 10) == previous_meta
+    finally:
+        reader.detach()
+        shm.close(unlink=True)
+
+
+def test_reader_rejects_stable_row_count_mismatch(lib):
+    """A stable header paired with truncated rows is rejected rather than clearing the cache."""
+    name = _unique("mismatch")
+    shm = WorkloadShm.create_v4(name, 4, lib=lib)
+    reader = WorkloadSharedMemoryReader(name)
+    try:
+        shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 5.0)])
+        reader.attach()
+        cache = _FakeCache()
+        assert reader.read_and_patch_cache(cache) == (1, False)
+        previous_meta = reader.entry_meta(1, 10).copy()
+        # Five is below the product cap but beyond this segment's four physical slots.
+        _poke_entry_count(name, 5)
+        assert reader.read_and_patch_cache(cache) == (None, False)
+        assert cache.patched == {(1, 10): (PDRole.ROLE_P, 5.0)}
+        assert reader.entry_meta(1, 10) == previous_meta
+    finally:
+        reader.detach()
+        shm.close(unlink=True)
+
+
+def test_reader_accepts_legal_empty_snapshot(lib):
+    """An actual zero-entry snapshot remains a valid empty result, distinct from read failure."""
+    name = _unique("empty")
+    shm = WorkloadShm.create_v4(name, 8, lib=lib)
+    reader = WorkloadSharedMemoryReader(name)
+    try:
+        reader.attach()
+        cache = _FakeCache()
+        assert reader.read_and_patch_cache(cache) == (0, False)
+        assert cache.patched == {}
+    finally:
+        reader.detach()
         shm.close(unlink=True)
 
 
@@ -293,6 +407,47 @@ def _poke_sequence(name: str, sequence: int) -> None:
         os.close(fd)
 
 
+def _poke_entry_count(name: str, entry_count: int) -> None:
+    """Set a bounded but physically impossible entry count in this isolated test."""
+    libc = ctypes.CDLL(None)
+    shm_open = libc.shm_open
+    shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+    shm_open.restype = ctypes.c_int
+    posix_name = name if name.startswith("/") else f"/{name}"
+    fd = shm_open(posix_name.encode("utf-8"), os.O_RDWR, 0o600)
+    if fd < 0:
+        raise OSError("shm_open failed while setting entry_count")
+    try:
+        mm = mmap.mmap(fd, 24)
+        try:
+            mm[16:20] = entry_count.to_bytes(4, "little")
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+
+def _poke_stats_tag(name: str, tag: int) -> None:
+    """Set the slot-0 stats tag in this isolated integration test."""
+    libc = ctypes.CDLL(None)
+    shm_open = libc.shm_open
+    shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+    shm_open.restype = ctypes.c_int
+    posix_name = name if name.startswith("/") else f"/{name}"
+    fd = shm_open(posix_name.encode("utf-8"), os.O_RDWR, 0o600)
+    if fd < 0:
+        raise OSError("shm_open failed while setting stats tag")
+    try:
+        mm = mmap.mmap(fd, HEADER_SIZE + ENTRY_SIZE)
+        try:
+            stats_tag_offset = HEADER_SIZE + 32 + 8
+            mm[stats_tag_offset : stats_tag_offset + 8] = tag.to_bytes(8, "little")
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+
 def test_schema_mismatch_is_refused(lib):
     """A non-schema-7 header is refused by the Reader (runtime guard; attach-time gate is
     covered by the Rust `attach_refuses_foreign_schema` test).
@@ -312,6 +467,21 @@ def test_schema_mismatch_is_refused(lib):
         assert cache.patched == {}
     finally:
         reader.detach()
+        shm.close(unlink=True)
+
+
+def test_native_stats_tag_mismatch_invalidates_metrics_row(lib):
+    """A stats word from another slot generation must expose zero metrics and an invalid row."""
+    name = _unique("stats")
+    shm = WorkloadShm.create_v4(name, 8, lib=lib)
+    try:
+        shm.write_snapshot_v4([(1, 10, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
+        assert shm.cas_add(1, 10, 1, 0.0, 1.0, slot=0)[0] == STATUS_OK
+        _poke_stats_tag(name, 2)
+        row = shm.load_entry(0)
+        assert not row["flags"] & FLAG_VALID
+        assert row["total_requests"] == 0
+    finally:
         shm.close(unlink=True)
 
 

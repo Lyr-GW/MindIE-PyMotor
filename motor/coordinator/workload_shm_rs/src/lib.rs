@@ -65,6 +65,12 @@ pub struct LoadedEntry {
 }
 const _: () = assert!(std::mem::size_of::<LoadedEntry>() == 40);
 
+#[cfg(test)]
+struct TestCommitSync {
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 pub struct Segment {
     base: *mut u8,
     size: usize,
@@ -73,6 +79,8 @@ pub struct Segment {
     name: Vec<u8>, // NUL-terminated POSIX name, for shm_unlink on close
     created: bool,
     writer: Mutex<WriterState>,
+    #[cfg(test)]
+    test_commit_sync: Mutex<Option<TestCommitSync>>,
 }
 
 #[derive(Default)]
@@ -167,6 +175,16 @@ impl Segment {
         }
     }
 
+    #[cfg(test)]
+    fn set_test_commit_sync(&self, sync: TestCommitSync) {
+        *self.test_commit_sync.lock().unwrap() = Some(sync);
+    }
+
+    #[cfg(test)]
+    fn take_test_commit_sync(&self) -> Option<TestCommitSync> {
+        self.test_commit_sync.lock().unwrap().take()
+    }
+
     fn snapshot_commit(&self, entry_count: u32, bump_instance_version: bool) -> ShmStatus {
         let mut writer = self.writer.lock().unwrap();
         if !writer.staging {
@@ -180,6 +198,11 @@ impl Segment {
             return status;
         }
         self.begin_write(&mut writer);
+        #[cfg(test)]
+        if let Some(sync) = self.take_test_commit_sync() {
+            let _ = sync.reached.send(());
+            let _ = sync.resume.recv_timeout(std::time::Duration::from_secs(5));
+        }
         for (index, member) in writer.pending.iter().enumerate() {
             self.slot(index as u32).publish(*member);
         }
@@ -370,7 +393,11 @@ pub extern "C" fn mindie_wl_schema_version() -> u32 {
 /// # Safety
 /// `name` must be a valid NUL-terminated C string; `out_handle` a valid, writable pointer.
 unsafe fn create_segment(name: *const c_char, max_entries: u32, out_handle: *mut u64) -> ShmStatus {
-    if name.is_null() || out_handle.is_null() || max_entries == 0 {
+    if name.is_null()
+        || out_handle.is_null()
+        || max_entries == 0
+        || max_entries > layout::DEFAULT_MAX_ENTRIES
+    {
         return error::BAD_ARG;
     }
     if !AtomicU128::is_lock_free() {
@@ -422,6 +449,8 @@ unsafe fn create_segment(name: *const c_char, max_entries: u32, out_handle: *mut
         name: cn,
         created: true,
         writer: Mutex::default(),
+        #[cfg(test)]
+        test_commit_sync: Mutex::new(None),
     };
     use std::io::Read;
     let mut epoch = [0u8; 16];
@@ -489,6 +518,10 @@ pub unsafe extern "C" fn mindie_wl_attach(name: *const c_char, out_handle: *mut 
         return error::SYSCALL;
     }
     let size = st.st_size as usize;
+    if size > layout::total_size(layout::DEFAULT_MAX_ENTRIES) {
+        libc::close(fd);
+        return error::SCHEMA_MISMATCH;
+    }
     let base = map_fd(fd, size);
     libc::close(fd);
     if base.is_null() {
@@ -511,6 +544,7 @@ pub unsafe extern "C" fn mindie_wl_attach(name: *const c_char, out_handle: *mut 
         (*(base.add(layout::OFF_MAX_ENTRIES) as *const AtomicU32)).load(Ordering::Acquire);
     let word = |offset: usize| (&*base.add(offset).cast::<AtomicU64>()).load(Ordering::Acquire);
     if max_entries == 0
+        || max_entries > layout::DEFAULT_MAX_ENTRIES
         || layout::total_size(max_entries) > size
         || base as usize & 63 != 0
         || word(layout::OFF_STRIDES) != layout::STRIDES
@@ -531,6 +565,8 @@ pub unsafe extern "C" fn mindie_wl_attach(name: *const c_char, out_handle: *mut 
             heartbeat: word(layout::OFF_HEARTBEAT),
             ..WriterState::default()
         }),
+        #[cfg(test)]
+        test_commit_sync: Mutex::new(None),
     };
     *out_handle = boxed_handle(seg);
     error::OK
@@ -930,22 +966,79 @@ mod tests {
     }
 
     #[test]
-    fn odd_sequence_visible_during_write() {
+    fn snapshot_commit_exposes_odd_sequence_then_even() {
+        use std::sync::mpsc::channel;
+
         let name = unique_name("odd");
         let cn = CString::new(name).unwrap();
         unsafe {
             let mut h: u64 = 0;
             assert_eq!(mindie_wl_create_v7(cn.as_ptr(), 4, &mut h), error::OK);
-            let s = seg(h).unwrap();
-            let mut writer = s.writer.lock().unwrap();
-            s.begin_write(&mut writer);
-            let seq = s.atomic_i64(layout::OFF_SEQUENCE).load(Ordering::Acquire);
-            assert_eq!(seq % 2, 1, "sequence must be odd mid-write");
-            s.end_write(&mut writer);
-            let seq2 = s.atomic_i64(layout::OFF_SEQUENCE).load(Ordering::Acquire);
-            assert_eq!(seq2 % 2, 0, "sequence must be even after end_write");
-            drop(writer);
+            assert_eq!(mindie_wl_snapshot_begin(h), error::OK);
+            assert_eq!(
+                mindie_wl_snapshot_write_entry_v4(
+                    h,
+                    0,
+                    1,
+                    10,
+                    layout::ROLE_PREFILL,
+                    0,
+                    layout::FLAG_VALID,
+                    0.0
+                ),
+                error::OK
+            );
+            let (reached_tx, reached_rx) = channel();
+            let (resume_tx, resume_rx) = channel();
+            seg(h).unwrap().set_test_commit_sync(TestCommitSync {
+                reached: reached_tx,
+                resume: resume_rx,
+            });
+            let commit = std::thread::spawn(move || mindie_wl_snapshot_commit(h, 1, 1));
+            if reached_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+            {
+                let _ = resume_tx.send(());
+                let _ = commit.join();
+                panic!("snapshot_commit did not expose its odd sequence");
+            }
+            assert_eq!(
+                seg(h)
+                    .unwrap()
+                    .atomic_i64(layout::OFF_SEQUENCE)
+                    .load(Ordering::Acquire)
+                    % 2,
+                1,
+                "snapshot_commit must expose an odd sequence while publishing"
+            );
+            resume_tx.send(()).unwrap();
+            assert_eq!(commit.join().unwrap(), error::OK);
+            assert_eq!(
+                seg(h)
+                    .unwrap()
+                    .atomic_i64(layout::OFF_SEQUENCE)
+                    .load(Ordering::Acquire)
+                    % 2,
+                0,
+                "snapshot_commit must publish an even sequence after commit"
+            );
             assert_eq!(mindie_wl_close(h, 1), error::OK);
+        }
+    }
+
+    #[test]
+    fn create_rejects_zero_and_over_capacity() {
+        let name = unique_name("bound");
+        let cn = CString::new(name).unwrap();
+        unsafe {
+            let mut h = 0;
+            assert_eq!(mindie_wl_create_v7(cn.as_ptr(), 0, &mut h), error::BAD_ARG);
+            assert_eq!(
+                mindie_wl_create_v7(cn.as_ptr(), layout::DEFAULT_MAX_ENTRIES + 1, &mut h),
+                error::BAD_ARG
+            );
+            assert_eq!(h, 0);
         }
     }
 
