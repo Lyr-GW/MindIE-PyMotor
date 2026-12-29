@@ -74,7 +74,8 @@
               "kv_connector_extra_config": {
                 "backend": "memcache",
                 "use_layerwise": true,
-                "layerwise_prefetch_layers": 4
+                "layerwise_prefetch_layers": 4,
+                "use_scheduler_lookup": true
               }
             }
           ]
@@ -86,10 +87,8 @@
       },
       "additional-config": {
         "enable_cpu_binding": true,
-        "enable_flashcomm1": true,
         "enable_fused_mc2": 2,
-        "multistream_overlap_shared_expert": false,
-        "enable_shared_expert_dp": true
+        "multistream_overlap_shared_expert": false
       },
       "data_parallel_size": 1,
       "tensor_parallel_size": 1,
@@ -117,7 +116,7 @@
       "async-scheduling": true,
       "enable-prefix-caching": true,
       "compilation-config": {
-        "cudagraph_mode": "FULL_DECODE_ONLY"
+        "cudagraph_mode": "PIECEWISE"
       },
       "speculative-config": {
         "num_speculative_tokens": 5,
@@ -144,22 +143,14 @@
                 "decode": {
                   "pcp_size": 1
                 }
-              },
-              "kv_load_failure_policy": "fail"
+              }
             },
             {
               "kv_connector": "AscendStoreConnector",
               "kv_role": "kv_consumer",
               "kv_connector_extra_config": {
                 "backend": "memcache",
-                "use_layerwise": false
-              }
-            },
-            {
-              "kv_connector": "PreemptOffloadConnector",
-              "kv_role": "kv_consumer",
-              "kv_connector_extra_config": {
-                "cpu_bytes_to_use_per_rank": 4294967296
+                "use_layerwise": true
               }
             }
           ]
@@ -182,7 +173,6 @@
         },
         "multistream_overlap_shared_expert": true,
         "enable_mlapo": true,
-        "enable_shared_expert_dp": true,
         "finegrained_tp_config": {
           "lmhead_tensor_parallel_size": 8
         }
@@ -195,6 +185,6 @@
   },
   "kv_cache_store_config": {
     "backend": "memcache",
-    "local_service_mode": "standalone"
+    "local_service_mode": "inprocess"
   }
 }
