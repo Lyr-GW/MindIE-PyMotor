@@ -14,7 +14,11 @@
     "weight_mount_path": "<请填写GLM-5.3-W8A8C8-mxfp8权重目录>"
   },
   "motor_controller_config": {},
-  "motor_coordinator_config": {},
+  "motor_coordinator_config": {
+    "scheduler_config": {
+      "enable_pd_separation_fallback_to_hybrid": false
+    }
+  },
   "motor_engine_prefill_config": {
     "engine_type": "vllm",
     "dispatch_profile": "trigger",
@@ -66,7 +70,6 @@
               "kv_role": "kv_producer",
               "kv_port": "29100",
               "kv_connector_extra_config": {
-                "use_ascend_direct": true,
                 "use_layerwise": true,
                 "prefill": {
                   "pp_layer_partition": "42,36",
@@ -111,10 +114,8 @@
       "decode-context-parallel-size": 8,
       "block-size": 128,
       "cp-kv-cache-interleave-size": 128,
-      "seed": 1024,
       "served_model_name": "glm",
       "max-model-len": 1048576,
-      "safetensors-load-strategy": "prefetch",
       "max-num-batched-tokens": 240,
       "compilation-config": {
         "cudagraph_mode": "PIECEWISE"
@@ -163,7 +164,6 @@
               "kv_role": "kv_consumer",
               "kv_port": "29200",
               "kv_connector_extra_config": {
-                "use_ascend_direct": true,
                 "use_layerwise": true,
                 "prefill": {
                   "pp_layer_partition": "42,36",
@@ -189,8 +189,7 @@
       "data_parallel_size": 2,
       "tensor_parallel_size": 8,
       "pipeline_parallel_size": 1,
-      "data_parallel_rpc_port": 16600,
-      "prefill-context-parallel-size": 1
+      "data_parallel_rpc_port": 16600
     }
   },
   "kv_cache_store_config": {

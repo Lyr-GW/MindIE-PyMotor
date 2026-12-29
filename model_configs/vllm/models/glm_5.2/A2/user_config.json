@@ -13,7 +13,11 @@
     "weight_mount_path": "<请填写GLM-5.2-w8a8c8权重目录>"
   },
   "motor_controller_config": {},
-  "motor_coordinator_config": {},
+  "motor_coordinator_config": {
+    "scheduler_config": {
+      "enable_pd_separation_fallback_to_hybrid": false
+    }
+  },
   "motor_engine_prefill_config": {
     "engine_type": "vllm",
     "engine_config": {
@@ -60,7 +64,6 @@
               "kv_role": "kv_producer",
               "kv_port": "30000",
               "kv_connector_extra_config": {
-                "use_ascend_direct": true,
                 "prefill": {
                   "pp_layer_partition": "20,20,20,18",
                   "pcp_size": 8
@@ -140,7 +143,6 @@
               "kv_role": "kv_consumer",
               "kv_port": "30100",
               "kv_connector_extra_config": {
-                "use_ascend_direct": true,
                 "prefill": {
                   "pp_layer_partition": "20,20,20,18",
                   "pcp_size": 8
