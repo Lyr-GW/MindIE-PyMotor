@@ -8,19 +8,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""
-Shared memory layout for workload data.
-Schema 7, little-endian. The seqlock protects membership snapshots.
-The header pack/unpack helpers operate on private buffers. Live words require native atomic access.
-"""
+"""Shared memory layout constants for workload data.
 
-import struct
-from dataclasses import dataclass
-
-# Magic: 4-byte format signature at start of shared memory header.
-# "WKLD" (WorkLoad) as ASCII -> 0x57 0x4B 0x4C 0x44 = 0x574B4C44 (little-endian).
-# Readers check this to ensure the buffer is our workload shm layout, not other data or corruption.
-MAGIC = 0x574B4C44
+Schema 7, little-endian. The seqlock protects membership snapshots. Live words require native
+atomic access; the Rust library owns all live header and slot serialization.
+"""
 
 # Schema version for layout compatibility.
 # Schema 4: per-slot CAS, tokens 8-aligned at offset 16.
@@ -38,8 +30,6 @@ ROLE_ENCODE = 3
 
 # Preserve offsets 0..63. Epoch, header and slot sizes, mode and reserved bytes follow.
 HEADER_SIZE = 128
-HEADER_FMT = "<I H H q I I Q Q Q Q Q 16s I I Q 32x"
-HEARTBEAT_OFFSET = 32  # bytes 32-40: heartbeat_sequence (Q)
 HEARTBEAT_STALE_SEC = 5.0  # If heartbeat unchanged for this long, Infer treats shm as stale
 
 # Metadata, tagged ledger, tagged stats and 16 bytes of padding.
@@ -53,80 +43,6 @@ FLAG_VALID = 0b0000_0010
 DEFAULT_WORKLOAD_SHM_MAX_ENTRIES = 10240
 
 
-@dataclass(frozen=True)
-class WorkloadShmHeader:
-    """Header fields for workload shared memory (128 bytes). Used by pack_header/unpack_header."""
-
-    magic: int
-    schema_version: int
-    sequence: int
-    entry_count: int
-    max_entries: int
-    instance_version: int = 0
-    heartbeat_sequence: int = 0
-    prefill_sequence: int = 0
-    decode_sequence: int = 0
-    hybrid_sequence: int = 0
-    epoch: int = 0
-
-
-def pack_header(header: WorkloadShmHeader) -> bytes:
-    """Pack header into 128 bytes. Unsigned sequence fields are normalized to uint64."""
-    instance_version = header.instance_version
-    heartbeat_sequence = header.heartbeat_sequence
-    prefill_sequence = header.prefill_sequence
-    decode_sequence = header.decode_sequence
-    hybrid_sequence = header.hybrid_sequence
-    if instance_version < 0 or instance_version > (1 << 64) - 1:
-        instance_version = instance_version % (1 << 64)
-    if heartbeat_sequence < 0 or heartbeat_sequence > (1 << 64) - 1:
-        heartbeat_sequence = heartbeat_sequence % (1 << 64)
-    if prefill_sequence < 0 or prefill_sequence > (1 << 64) - 1:
-        prefill_sequence = prefill_sequence % (1 << 64)
-    if decode_sequence < 0 or decode_sequence > (1 << 64) - 1:
-        decode_sequence = decode_sequence % (1 << 64)
-    if hybrid_sequence < 0 or hybrid_sequence > (1 << 64) - 1:
-        hybrid_sequence = hybrid_sequence % (1 << 64)
-    return struct.pack(
-        HEADER_FMT,
-        header.magic,
-        header.schema_version,
-        0,  # padding
-        header.sequence,
-        header.entry_count,
-        header.max_entries,
-        instance_version,
-        heartbeat_sequence,
-        prefill_sequence,
-        decode_sequence,
-        hybrid_sequence,
-        header.epoch.to_bytes(16, "little"),
-        HEADER_SIZE,
-        ENTRY_SIZE,
-        128,
-    )
-
-
-def unpack_header(buf: memoryview) -> WorkloadShmHeader:
-    """Parse 128-byte header from buffer. Returns WorkloadShmHeader."""
-    if len(buf) < HEADER_SIZE:
-        raise ValueError(f"Buffer too small for header: {len(buf)} < {HEADER_SIZE}")
-    t = struct.unpack(HEADER_FMT, buf[:HEADER_SIZE])
-    return WorkloadShmHeader(
-        magic=t[0],
-        schema_version=t[1],
-        sequence=t[3],
-        entry_count=t[4],
-        max_entries=t[5],
-        instance_version=t[6],
-        heartbeat_sequence=t[7],
-        prefill_sequence=t[8],
-        decode_sequence=t[9],
-        hybrid_sequence=t[10],
-        epoch=int.from_bytes(t[11], "little"),
-    )
-
-
 def total_size(max_entries: int) -> int:
-    """Total shared memory size in bytes."""
+    """Return the total shared-memory size for ``max_entries`` physical slots."""
     return HEADER_SIZE + max_entries * ENTRY_SIZE

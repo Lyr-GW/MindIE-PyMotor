@@ -232,7 +232,7 @@ def load_native_library(path: str | None = None) -> ctypes.CDLL:
     )
 
 
-def _decode(row: _ScoreEntry) -> dict[str, Any]:
+def _decode(row: _ScoreEntry, *, slot: int | None = None) -> dict[str, Any]:
     result = {
         "instance_id": row.instance_id,
         "endpoint_id": row.endpoint_id,
@@ -245,6 +245,8 @@ def _decode(row: _ScoreEntry) -> dict[str, Any]:
     }
     if isinstance(row, _LoadedEntry):
         result["total_requests"] = row.total_requests
+    if slot is not None:
+        result["slot"] = slot
     return result
 
 
@@ -441,7 +443,7 @@ class WorkloadShm:
             read(self._handle, buf, cap, ctypes.byref(out_n)),
             "load_entries",
         )
-        return [dict(_decode(buf[i]), slot=i) for i in range(out_n.value)]
+        return [_decode(buf[i], slot=i) for i in range(out_n.value)]
 
     def read_header(self) -> dict[str, int]:
         """Read header scalars: schema_version, sequence, entry_count, instance_version, heartbeat."""

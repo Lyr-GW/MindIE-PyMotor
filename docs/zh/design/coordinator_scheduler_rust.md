@@ -230,7 +230,7 @@ release（正常结束 / PD 分阶段释放 / 回滚 / 残留清理）:
 | `motor/coordinator/workload_shm_rs/src/lib.rs` | POSIX SHM 管理、延迟 seqlock 快照与 C ABI 导出 |
 | `motor/coordinator/workload_shm_rs/src/layout.rs` | Schema 7 Header/Slot 偏移、对齐与标志常量 |
 | `motor/coordinator/workload_shm_rs/src/error.rs` | C ABI 状态码定义 |
-| `motor/coordinator/scheduler/runtime/workload_shm/layout.py` | Python 侧 Schema 7 头/槽位常量与头部离线编解码辅助 |
+| `motor/coordinator/scheduler/runtime/workload_shm/layout.py` | Python 侧 Schema 7 头/槽位常量与容量计算辅助 |
 | `motor/coordinator/scheduler/runtime/workload_shm/native.py` | `ctypes` 绑定与 `WorkloadShm` 类 |
 | `motor/coordinator/scheduler/runtime/workload_shm/writer.py` | Mgmt 写端、路由四元组换址检测与外部 `native` 接管 |
 | `motor/coordinator/scheduler/runtime/workload_shm/reader.py` | Worker 读端与心跳陈旧检测 |

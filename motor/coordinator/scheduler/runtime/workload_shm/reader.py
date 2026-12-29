@@ -109,10 +109,14 @@ class WorkloadSharedMemoryReader:
                 return (None, False)
             heartbeat_stale = self._update_heartbeat_and_check_stale(int(header["heartbeat"]))
             snapshot = None
-            for _ in range(STABLE_SNAPSHOT_READ_ATTEMPTS):
-                header = self._native.read_header()
-                if not self._is_valid_header(header):
-                    return (None, heartbeat_stale)
+            for attempt in range(STABLE_SNAPSHOT_READ_ATTEMPTS):
+                # Reuse the header that supplied the heartbeat on the first pass. Every retry
+                # must obtain a fresh header so a transient load failure cannot publish a stale
+                # row count or membership version.
+                if attempt:
+                    header = self._native.read_header()
+                    if not self._is_valid_header(header):
+                        return (None, heartbeat_stale)
                 sequence = int(header["sequence"])
                 if sequence % 2 == 1:
                     continue
@@ -124,7 +128,6 @@ class WorkloadSharedMemoryReader:
                 if (
                     int(header_after.get("schema_version", -1)) == SCHEMA_VERSION
                     and int(header_after["sequence"]) == sequence
-                    and int(header_after["sequence"]) % 2 == 0
                     and int(header_after["entry_count"]) == entry_count
                     and int(header_after["instance_version"]) == int(header["instance_version"])
                 ):
