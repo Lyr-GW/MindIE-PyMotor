@@ -124,13 +124,18 @@ impl Slot {
     }
 
     pub fn score(&self) -> ScoreEntry {
-        // Load ledger with Acquire first (strict reverse of publish()'s Release store)
-        // so that observing a new generation guarantees seeing its ids and role_generation.
         let word = self.ledger.load(Acquire);
         let ids = self.ids.load(Acquire);
         let meta = self.role_generation.load(Acquire);
         let mut flags = 0;
         if word & VALID != 0 {
+            // Publishing invalidates the old ledger before storing either identity field.
+            // If either field came from a replacement, this load must see the invalidation
+            // or a newer tag. Same-tag workload CAS updates do not change slot identity.
+            let after = self.ledger.load(Acquire);
+            if after & VALID == 0 || tag(after) != tag(word) {
+                return ScoreEntry::default();
+            }
             flags |= layout::FLAG_VALID;
         }
         if word & BLOCKED != 0 {
@@ -288,41 +293,50 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_publish_and_read_never_exposes_torn_valid_identity() {
+    fn concurrent_publish_never_exposes_torn_valid_score_or_metrics() {
         use std::sync::{
             atomic::{AtomicBool, Ordering},
-            Arc,
+            Barrier,
         };
 
-        let slot = Arc::new(Slot::default());
-        let done = Arc::new(AtomicBool::new(false));
-        let writer_slot = Arc::clone(&slot);
-        let writer_done = Arc::clone(&done);
-        let writer = std::thread::spawn(move || {
-            for round in 1u32..=20_000 {
-                writer_slot.publish(Member {
-                    iid: round as i32,
-                    eid: (round * 10) as i32,
-                    role: (round % 4) as u8,
-                    generation: round,
-                    flags: layout::FLAG_VALID,
-                    seed: round as f64,
-                });
-            }
-            writer_done.store(true, Ordering::Release);
-        });
+        let slot = Slot::default();
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for round in 1u32..=200_000 {
+                    slot.publish(Member {
+                        iid: round as i32,
+                        eid: (round * 10) as i32,
+                        role: (round % 4) as u8,
+                        generation: round,
+                        flags: layout::FLAG_VALID,
+                        seed: round as f64,
+                    });
+                }
+                done.store(true, Ordering::Release);
+            });
 
-        while !done.load(Ordering::Acquire) {
-            let entry = slot.read();
-            if entry.score.flags & layout::FLAG_VALID != 0 {
-                let round = entry.score.instance_id as u32;
-                assert_eq!(entry.score.endpoint_id, (round * 10) as i32);
-                assert_eq!(entry.score.role, (round % 4) as u8);
-                assert_eq!(entry.score.generation, round);
-                assert_eq!(entry.score.active_tokens, round as f64);
-                assert_eq!(entry.score.slot_tag, round);
+            let check = |entry: ScoreEntry| {
+                if entry.flags & layout::FLAG_VALID != 0 {
+                    let round = entry.instance_id as u32;
+                    assert_eq!(entry.endpoint_id, (round * 10) as i32);
+                    assert_eq!(entry.role, (round % 4) as u8);
+                    assert_eq!(entry.generation, round);
+                    assert_eq!(entry.active_tokens, round as f64);
+                    assert_eq!(entry.slot_tag, round);
+                }
+            };
+            start.wait();
+            while !done.load(Ordering::Acquire) {
+                check(slot.score());
+                check(slot.read().score);
             }
-        }
-        writer.join().unwrap();
+            let last = slot.score();
+            assert_eq!(last.flags, layout::FLAG_VALID);
+            assert_eq!(last.generation, 200_000);
+            check(last);
+        });
     }
 }

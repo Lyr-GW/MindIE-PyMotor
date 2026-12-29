@@ -60,7 +60,7 @@ STATUS_SLOT_INVALID = 3
 STATUS_NOT_ATTACHED = 5
 STATUS_BAD_ARG = 8
 STATUS_OVERFLOW = 9
-MIN_ABI_VERSION = 5
+MIN_ABI_VERSION = 6
 
 
 class _ScoreEntry(ctypes.Structure):
@@ -129,7 +129,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.mindie_wl_schema_version.restype = ctypes.c_uint32
     lib.mindie_wl_schema_version.argtypes = []
     lib.mindie_wl_epoch.restype = ctypes.c_uint64
-    lib.mindie_wl_epoch.argtypes = [ctypes.c_uint64, ctypes.c_bool]
+    lib.mindie_wl_epoch.argtypes = [ctypes.c_uint64, ctypes.c_int]
     lib.mindie_wl_attach.restype = ctypes.c_int32
     lib.mindie_wl_attach.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64)]
     lib.mindie_wl_close.restype = ctypes.c_int32
@@ -263,7 +263,7 @@ class WorkloadShm:
         self._lib = lib
         self._handle = handle
         # Hex keeps the full mapping identity across msgpack's 64-bit integer limit.
-        self.epoch = f"{lib.mindie_wl_epoch(handle, True):016x}{lib.mindie_wl_epoch(handle, False):016x}"
+        self.epoch = f"{lib.mindie_wl_epoch(handle, 1):016x}{lib.mindie_wl_epoch(handle, 0):016x}"
         self._created = created
         self._name = name
 

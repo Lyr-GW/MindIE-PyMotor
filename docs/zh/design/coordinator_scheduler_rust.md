@@ -34,7 +34,7 @@ Coordinator 不再运行独立 Scheduler 子进程：控制面能力统一收口
 | 模块 | 文件 | 职责 |
 |------|------|------|
 | 槽位原子账本 | `motor/coordinator/workload_shm_rs/src/ledger.rs` | 64 B 双 `AtomicU128` 槽位、`slot_tag` 校验与饱和统计 |
-| 共享段与 FFI | `motor/coordinator/workload_shm_rs/src/lib.rs` | POSIX `shm_open`/`mmap`、延迟 seqlock 快照与 ABI 5 导出 |
+| 共享段与 FFI | `motor/coordinator/workload_shm_rs/src/lib.rs` | POSIX `shm_open`/`mmap`、延迟 seqlock 快照与 ABI 6 导出 |
 | 布局与状态码 | `motor/coordinator/workload_shm_rs/src/{layout,error}.rs` | Schema 7 偏移量、标志位与状态码定义 |
 | 原生绑定 | `motor/coordinator/scheduler/runtime/workload_shm/native.py` | `ctypes` 绑定、ABI/Schema 强校验与 `WorkloadShm` 封装 |
 | Mgmt 写端 | `motor/coordinator/scheduler/runtime/workload_shm/writer.py` | 快照编排、固定槽位维护、原地换址检测与热接管 |
@@ -93,20 +93,23 @@ t3     C · tag 3      A · tag 102 · tokens 0       D · tag 8
 
 ```text
 Slot::publish():  invalidate(VALID=0) -> stats(tag) -> ids -> role_generation -> ledger(VALID=1, tag) [Release]
-Slot::read():     ledger [Acquire]    -> ids        -> role_generation        -> stats(校验 tag)       [Acquire]
+Slot::score():    ledger [Acquire] -> ids -> role_generation -> ledger(校验 VALID 与 tag) [Acquire]
+Slot::read():     score() -> stats(校验 tag) [Acquire]
 ```
 
-- **严格逆序**：`Slot::score()` 先以 `Acquire` 读 `ledger`，再读 `ids` 和 `role_generation`；`Slot::read()` 末尾复核 `stats` 高 64 位等于 `slot_tag`，失配则清 `flags = 0` 丢弃并发换代瞬态样本，无 seqlock 读路径也不会看到“旧身份 + 新负载”的撕裂组合。
+- **身份一致性**：`Slot::score()` 读取身份字段后复核主账本。第二次读取发现槽位失效或标签变化时返回无效行。同代 CAS 可更新负载与在途计数，读取仍可采用第一次读取的账本。`Slot::read()` 额外校验累计统计的标签。
 - **双字分离**：主账本决定分配成败；`total_requests` 仅在分配成功后按原 `slot_tag` 独立 CAS 加一，遇换代即停，达 `u64::MAX` 保持饱和。打分路径只读 32 B `ScoreEntry`（跳过 `stats`），释放路径只更新主账本；两个原子字不提供联合事务。
 
 ## 成员快照与控制面
 
 **延迟 Seqlock 快照发布**：
 
+同一进程内的句柄通过互斥锁维护写端暂存和头部计数，Mgmt 串行编排完整的快照事务。槽位读取和 CAS 通过共享原子字段执行。
+
 ```text
 snapshot_begin()       -> 清空进程私有 pending，置 staging=true（不触碰共享内存 seqlock）
 snapshot_write_entry() -> 顺序写入 pending（要求 slot 连续；超容清理 staging 返回 NO_SPACE）
-snapshot_commit()      -> 1) validate_plan() 预检容量、重复身份、禁止活槽搬迁、slot_tag < TAG_MAX
+snapshot_commit()      -> 1) validate_plan() 校验容量、暂存条目数、重复身份、活槽位置及标签余量
                           2) 预检失败直接清空 staging 返回错误，seqlock 保持偶数零扰动
                           3) 预检通过后 begin_write() 置奇 -> 逐槽 publish/invalidate -> 更新版本与序号 -> end_write() 置偶
 ```
@@ -160,7 +163,7 @@ release（正常结束 / PD 分阶段释放 / 回滚 / 残留清理）:
 
 - **计数守卫**：`mindie_wl_cas_add_v7` 支持可选 `expected_count`（`-1` 关闭，`0..=u32::MAX` 启用）；未启用时仅因计数竞争可在 Rust 内最多重试 8 次，超限返回 `Changed`。零增量请求正常递增 `request_count` 与 `total_requests`；非有限负载或 `request_count == u32::MAX` 返回 `OVERFLOW`。
 - **日志降噪**：`select_and_allocate` 最多尝试 64 轮，权威重选每轮候选日志降为 `DEBUG`，仅提交成功时输出 `INFO` 汇总。
-- **Decode 末轮退避**：对已绑定引擎的 Decode 请求，非迁移回退路径在最后一轮 CAS 仍遇 `Changed` 时抛出 `DecodeAllocationContention`；`UnifiedPDRouter` 退避 1 ms 后保留已有 Prefill 预留与约束，仅重试一次 Decode 分配，再次耗尽才返回 503。无匹配引擎时直接返回原有 503。
+- **Decode 末轮退避**：对带引擎或分发能力约束的 Decode 请求，非迁移回退路径在最后一轮 CAS 仍遇 `Changed` 时抛出 `DecodeAllocationContention`；`UnifiedPDRouter` 退避 1 ms 后保留已有 Prefill 预留与约束，仅重试一次 Decode 分配，再次耗尽时记录异常状态与对应 trace 后返回 503。无匹配引擎时直接返回 503。
 
 **分配凭据与安全释放**：
 
@@ -181,10 +184,11 @@ release（正常结束 / PD 分阶段释放 / 回滚 / 残留清理）:
 
 不引入 `pyo3` 以避免与仓库现有的 `setup.py` 打包体系及多版本 CPython ABI 矩阵冲突。
 
-**ABI 5 导出接口**：Python 挂载前强校验 `mindie_wl_abi_version() >= 5` 且 `mindie_wl_schema_version() == 7`，`u128` 原子字不跨越 C ABI 边界。
+**ABI 6 导出接口**：Python 挂载前强校验 `mindie_wl_abi_version() == 6` 且 `mindie_wl_schema_version() == 7`，`u128` 原子字不跨越 C ABI 边界。
 
 - **段与控制面**：`mindie_wl_create_v7`、`mindie_wl_attach`、`mindie_wl_epoch`、`mindie_wl_close`、`mindie_wl_read_header`、`mindie_wl_heartbeat`、`mindie_wl_snapshot_begin`、`mindie_wl_snapshot_write_entry_v4`、`mindie_wl_snapshot_commit`、`mindie_wl_set_blocked`。
-- **数据面与读路径**：`mindie_wl_cas_add_v7`、`mindie_wl_cas_sub_floor0`、`mindie_wl_load_scores_v7`（32 B `ScoreEntry`）、`mindie_wl_load_metrics_v7` / `mindie_wl_load_entry_v7`（40 B `LoadedEntry`）。
+- **数据面与读路径**：`mindie_wl_cas_add_v7`、`mindie_wl_cas_sub_floor0`、`mindie_wl_load_scores_v7`（32 B `ScoreEntry`）、`mindie_wl_load_metrics_v7` / `mindie_wl_load_entry_v7`（40 B `LoadedEntry`）。单槽读取超过已发布的槽位范围时返回 `SLOT_INVALID`，范围内的空洞返回无效行。
+- **Epoch 读取**：`mindie_wl_epoch` 接受 `int` 选择参数，传 0 读取低 64 位，传非零值读取高 64 位。
 
 **状态码定义**：
 
@@ -198,7 +202,7 @@ release（正常结束 / PD 分阶段释放 / 回滚 / 残留清理）:
 | `5` | `NOT_ATTACHED` | 句柄为空或未挂载 |
 | `6` | `NO_SPACE` | 超出 `max_entries` 或输出缓冲区不足 |
 | `7` | `SYSCALL` | `shm_open` / `ftruncate` / `mmap` / `/dev/urandom` 调用失败 |
-| `8` | `BAD_ARG` | 参数非法（非有限/负 delta、非连续写入、空槽减账、活槽搬迁等） |
+| `8` | `BAD_ARG` | 参数非法（非有限/负 delta、非连续写入、暂存条目数失配、空槽减账、活槽搬迁等） |
 | `9` | `OVERFLOW` | 负载非有限、`request_count` 达 `u32::MAX` 或 `slot_tag` 耗尽 |
 | `10` | `UNSUPPORTED_ATOMICS` | 当前平台不支持无锁 `AtomicU128` |
 
@@ -214,7 +218,7 @@ release（正常结束 / PD 分阶段释放 / 回滚 / 残留清理）:
 
 - **构建优先级**：`build.sh` 通过 `scripts/ensure_rust.sh` 探测或安装 Cargo，按 `WORKLOAD_SHM_PREBUILT` → 已有 `motor/coordinator/workload_shm_rs/lib/libmindie_workload_shm.so` → `cargo build --release` 准备动态库；缺库时直接失败并拒绝产出 wheel，打包后再校验 wheel 成员。
 - **源码开发**：改 `.rs` 后需执行 `SKIP_WORKLOAD_SHM_BUILD=0 bash build.sh` 或在 crate 内执行 `cargo build --release`；`native.py` 优先加载 `lib/*.so` 再回退 `target/release/*.so`，缺失时抛出 `NativeWorkloadShmUnavailable`。`target/`、`lib/` 与 `Cargo.lock` 均由 `.gitignore` 忽略。
-- **配套升级**：Schema 7 / ABI 5 不兼容旧版本，升级须重建 `.so` 并同步重启 Mgmt 与所有 Inference Worker，禁止混用旧映射或旧原生库。
+- **配套升级**：Schema 7 / ABI 6 不兼容旧版本，升级须重建 `.so` 并同步重启 Mgmt 与所有 Inference Worker，禁止混用旧映射或旧原生库。
 
 ## 相关文件索引
 

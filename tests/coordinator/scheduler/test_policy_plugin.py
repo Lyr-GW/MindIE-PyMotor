@@ -478,6 +478,44 @@ async def scheduler_with_pool(spec=None, scheduler_type="load_balance", role=PDR
 
 
 @pytest.mark.asyncio
+async def test_rank_external_policy_falls_back_when_reader_is_detached(plugin_distribution, monkeypatch):
+    client, _, request = await scheduler_with_pool(plugin_distribution)
+    runner = client._policy_runners["prefill"]
+    rank = AsyncMock()
+    monkeypatch.setattr(runner, "rank", rank)
+    client._workload_reader = None
+    try:
+        assert await client._rank_external_policy(PDRole.ROLE_P, request, None, None, set(), 1) is None
+        assert runner._fallback_reasons["snapshot_error"] == 1
+        rank.assert_not_awaited()
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_allocation_retry_records_failure_when_mapping_changes(monkeypatch):
+    client, native, request = await scheduler_with_pool()
+    replacement = Mock()
+    obs = Mock()
+    monkeypatch.setattr("motor.coordinator.scheduler.runtime.scheduler_client.get_scheduling_obs_metrics", lambda: obs)
+    native.cas_add.side_effect = None
+    native.cas_add.return_value = (STATUS_CHANGED, 0.0)
+
+    async def refresh(_role):
+        if native.cas_add.called:
+            client._workload_reader.native = replacement
+
+    client._refresh_cache_from_workload_reader.side_effect = refresh
+    try:
+        assert await client.select_and_allocate(PDRole.ROLE_P, request) is None
+        native.cas_add.assert_called_once()
+        replacement.cas_add.assert_not_called()
+        assert obs.record_allocate.call_args.args[:2] == (PDRole.ROLE_P, "failed")
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_plugin_selection_commits_and_releases_through_core(plugin_distribution):
     client, native, request = await scheduler_with_pool(plugin_distribution)
     try:

@@ -2958,15 +2958,17 @@ class UnifiedPDRouter(BaseRouter):
                 break
             except DecodeAllocationContention as exc:
                 if retry:
-                    self.req_info.trace_obj.set_trace_error_message(str(exc))
+                    self.req_info.update_state(ReqState.EXCEPTION)
+                    self.req_info.trace_obj.set_trace_error_message(str(exc), is_meta=self.is_meta)
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
                 await asyncio.sleep(_DECODE_CONTENTION_BACKOFF_S)
         if result is None:
             error_message = f"No instance available for role {role}"
             if required_engine_type is not None:
                 error_message += f" with engine_type={required_engine_type}"
-            self.req_info.trace_obj.set_trace_error_message(error_message)
+            self.req_info.trace_obj.set_trace_error_message(error_message, is_meta=self.is_meta)
             if required_engine_type is not None:
+                self.req_info.update_state(ReqState.EXCEPTION)
                 raise HTTPException(status_code=503, detail=error_message)
             raise RuntimeError(error_message)
         ins, endpoint, workload = result

@@ -73,14 +73,15 @@ def _read_with_python(name: str, role: PDRole | None = None) -> tuple[tuple[int 
 
 
 def test_native_reports_abi(lib):
-    """ABI version is stable; production segments are schema 7."""
-    assert lib.mindie_wl_abi_version() >= MIN_ABI_VERSION
-    assert MIN_ABI_VERSION == 5
+    """The library and bindings agree on the ABI and epoch-half selector."""
+    assert lib.mindie_wl_abi_version() == MIN_ABI_VERSION == 6
     assert lib.mindie_wl_schema_version() == 7
     name = _unique("ab")
     shm = WorkloadShm.create_v4(name, 4, lib=lib)
     try:
         assert shm.read_header()["schema_version"] == SCHEMA_VERSION == 7
+        assert lib.mindie_wl_epoch(shm.handle, 0) == int(shm.epoch[16:], 16)
+        assert lib.mindie_wl_epoch(shm.handle, -1) == int(shm.epoch[:16], 16)
     finally:
         shm.close(unlink=True)
 
@@ -166,6 +167,14 @@ def test_staging_and_failed_snapshot_do_not_leave_sequence_odd(lib):
             shm._handle, 2, 1, 10, pdrole_to_shm_role(PDRole.ROLE_P), 0, FLAG_VALID, 0.0
         )
         assert status == STATUS_BAD_ARG
+        assert shm.read_header()["sequence"] == seq_before
+
+        # The declared count and physical capacity have different failure modes.
+        with pytest.raises(NativeWorkloadShmError, match="BadArg"):
+            shm.snapshot_commit(1)
+        shm.snapshot_begin()
+        with pytest.raises(NativeWorkloadShmError, match="NoSpace"):
+            shm.snapshot_commit(9)
         assert shm.read_header()["sequence"] == seq_before
 
         # A Python exception midway through staging must also leave sequence even and readable.
@@ -598,8 +607,11 @@ def test_old_ticket_cannot_charge_or_debit_reused_slot(lib, retire):
         tag = shm.load_entry(0)["slot_tag"]
         if retire == "hole":
             shm.write_snapshot_v4([(0, 0, 0, 0, 0, 0.0)])
+            assert not shm.load_entry(0)["flags"] & FLAG_VALID
         elif retire == "shrink":
             shm.write_snapshot_v4([])
+            with pytest.raises(NativeWorkloadShmError, match="SlotInvalid"):
+                shm.load_entry(0)
         shm.write_snapshot_v4([(2, 20, ROLE_PREFILL, 0, FLAG_VALID, 0.0)])
         b = shm.load_entry(0)
         assert b["slot_tag"] == tag + 1

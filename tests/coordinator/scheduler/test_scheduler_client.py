@@ -2667,7 +2667,8 @@ async def test_cache_failure_after_commit_keeps_original_release_ticket(native_l
 
 
 @pytest.mark.asyncio
-async def test_engine_bound_decode_distinguishes_contention_from_no_match(native_lib, monkeypatch):
+@pytest.mark.parametrize("constraint", ["engine", "capability"])
+async def test_constrained_decode_distinguishes_contention_from_no_match(native_lib, monkeypatch, constraint):
     from motor.coordinator.scheduler.runtime import scheduler_client
     from motor.coordinator.scheduler.runtime.workload_shm.native import STATUS_CHANGED
 
@@ -2676,6 +2677,11 @@ async def test_engine_bound_decode_distinguishes_contention_from_no_match(native
     instance = _make_cas_instance(1, 10)
     instance.role = PDRole.ROLE_D
     instance.engine_type = "vllm"
+    instance.dispatch_capabilities = ["decode_colocation"]
+    if constraint == "engine":
+        key, match, missing = "required_engine_type", "vllm", "sglang"
+    else:
+        key, match, missing = "required_dispatch_capability", "decode_colocation", "unknown"
     await im.refresh_instances(EventType.ADD, [instance])
     client, writer = await _client_with_shm(im, _cas_shm_name("busy"))
     try:
@@ -2685,10 +2691,10 @@ async def test_engine_bound_decode_distinguishes_contention_from_no_match(native
         monkeypatch.setattr(client._workload_reader.native, "cas_add", commit)
         monkeypatch.setattr(scheduler_client, "_MAX_CAS_ALLOCATE_ATTEMPTS", 2)
         with pytest.raises(DecodeAllocationContention):
-            await client.select_and_allocate(PDRole.ROLE_D, req, required_engine_type="vllm")
+            await client.select_and_allocate(PDRole.ROLE_D, req, **{key: match})
         assert commit.call_count == 2
         assert writer.native.load_entry(0)["request_count"] == 0
-        assert await client.select_and_allocate(PDRole.ROLE_D, req, required_engine_type="sglang") is None
+        assert await client.select_and_allocate(PDRole.ROLE_D, req, **{key: missing}) is None
         assert commit.call_count == 2
     finally:
         client._workload_reader.detach()

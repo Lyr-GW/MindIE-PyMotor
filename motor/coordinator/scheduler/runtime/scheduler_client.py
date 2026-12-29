@@ -1634,7 +1634,12 @@ class AsyncSchedulerClient:
         # native policies apply their own endpoint scoring and commit revalidation.
         snapshots = []
         pairs = {}
+        role_value = getattr(role, "value", None) or "union"
+        runner = self._policy_runners[role_value]
         reader = self._workload_reader
+        if reader is None or reader.native is None:
+            runner.record_fallback("snapshot_error")
+            return None
         mapping = reader.native
         slot_refs = {}
         for instance in instances:
@@ -1642,7 +1647,7 @@ class AsyncSchedulerClient:
                 continue
             for endpoint in instance.get_all_endpoints():
                 pair = (instance.id, endpoint.id)
-                meta = self._workload_reader.entry_meta(*pair)
+                meta = reader.entry_meta(*pair)
                 if pair in excluded or meta is None or int(meta.get("flags", 0)) & FLAG_BLOCKED:
                     continue
                 identity = CandidateId(*pair)
@@ -1658,8 +1663,6 @@ class AsyncSchedulerClient:
                         kv_cache_usage=get_endpoint_kv_cache_usage(instance, endpoint),
                     )
                 )
-        role_value = getattr(role, "value", None) or "union"
-        runner = self._policy_runners[role_value]
         if not snapshots:
             runner.record_fallback("no_eligible_candidates")
             return None
@@ -1687,7 +1690,7 @@ class AsyncSchedulerClient:
             runner.record_fallback("membership_changed")
             return None
         instance, endpoint = pairs[ranked[0].id]
-        meta = self._workload_reader.entry_meta(instance.id, endpoint.id)
+        meta = reader.entry_meta(instance.id, endpoint.id)
         if meta is None or (meta["slot"], meta["slot_tag"]) != slot_refs[ranked[0].id]:
             runner.record_fallback("membership_changed")
             return None
@@ -2503,6 +2506,10 @@ class AsyncSchedulerClient:
                 decision_expected = plugin_choice[3]
             # A retry or plugin await may have reattached a different mapping.
             if self._workload_reader is None or self._workload_reader.native is not native:
+                logger.warning(
+                    "Workload SHM mapping changed during allocation role=%s req_id=%s", role_str, req_info.req_id
+                )
+                obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
                 return None
             meta = self._workload_reader.entry_meta(out_instance.id, out_endpoint.id)
             if meta is None or int(meta.get("flags", 0)) & FLAG_BLOCKED:
@@ -2622,12 +2629,12 @@ class AsyncSchedulerClient:
             if status == STATUS_OVERFLOW:
                 logger.error("Workload ledger full instance=%s endpoint=%s", *pair)
             if status == STATUS_CHANGED:
-                # Only a conflict on the last attempt warrants retrying an engine-bound
+                # Only a conflict on the last attempt warrants retrying a constrained
                 # decode. No candidate, BLOCKED and stale slots retain their normal handling.
                 if (
                     _attempt + 1 == _MAX_CAS_ALLOCATE_ATTEMPTS
                     and role == PDRole.ROLE_D
-                    and normalized_engine_type
+                    and (normalized_engine_type or normalized_dispatch_capability)
                     and migration_fallback_pin is None
                 ):
                     obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)

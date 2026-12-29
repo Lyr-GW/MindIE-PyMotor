@@ -4198,6 +4198,7 @@ async def test_decode_retries_only_uncommitted_cas_contention(outcome):
     req = RequestInfo(req_id="busy", req_data={"model": "m"}, api="v1/completions", req_len=3)
     scheduler = _Scheduler()
     router = UnifiedPDRouter(req, config, scheduler=scheduler, request_manager=RequestManager(config))
+    router.is_meta = True
     record = AsyncMock(return_value=True)
     router._request_manager.add_req_attempt_workload = record
     success = await scheduler.select_and_allocate(PDRole.ROLE_D, req)
@@ -4221,6 +4222,8 @@ async def test_decode_retries_only_uncommitted_cas_contention(outcome):
                 await prepare()
             assert error.value.status_code == 503
             assert ("CAS contention" in error.value.detail) == (outcome == "persistent")
+            assert req.state == ReqState.EXCEPTION
+            assert req.trace_obj.meta_error_message == error.value.detail
         assert sleep.await_count == int(outcome != "no_match")
     assert allocate.await_count == (2 if outcome in ("recover", "persistent") else 1)
     assert all(call == allocate.await_args_list[0] for call in allocate.await_args_list)

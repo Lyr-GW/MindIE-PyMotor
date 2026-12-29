@@ -18,6 +18,7 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 use std::sync::atomic::{fence, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub mod error;
 pub mod layout;
@@ -38,7 +39,8 @@ use layout::{MAGIC, SCHEMA_VERSION};
 /// new would be UB via ctypes, so the mismatch must fail loudly).
 /// v5 requires the original physical slot and tag on every write. Old loaders
 /// cannot bind the new create symbol. No u128 values cross the C ABI.
-pub const ABI_VERSION: u32 = 5;
+/// v6 takes a C int as the epoch half selector.
+pub const ABI_VERSION: u32 = 6;
 
 /// Decoded snapshot, never an overlay on shared memory.
 #[repr(C)]
@@ -67,14 +69,19 @@ pub struct Segment {
     base: *mut u8,
     size: usize,
     max_entries: u32,
+    schema: u16,   // on-wire schema_version this segment carries
+    name: Vec<u8>, // NUL-terminated POSIX name, for shm_unlink on close
+    created: bool,
+    writer: Mutex<WriterState>,
+}
+
+#[derive(Default)]
+struct WriterState {
     entry_count: u32,
     instance_version: u64,
     heartbeat: u64,
     role_seq: [u64; 3], // prefill, decode, hybrid
     sequence: i64,
-    schema: u16,   // on-wire schema_version this segment carries
-    name: Vec<u8>, // NUL-terminated POSIX name, for shm_unlink on close
-    created: bool,
     staging: bool,
     pending: Vec<Member>,
 }
@@ -95,6 +102,7 @@ impl Segment {
     }
 
     fn write_static_header(&self) {
+        let writer = self.writer.lock().unwrap();
         unsafe {
             // schema (u16) + padding (u16) share one aligned u32 slot at offset 4.
             let schema_word = self.schema as u32; // padding = 0 in the high half
@@ -103,18 +111,18 @@ impl Segment {
             self.atomic_u32(layout::OFF_MAX_ENTRIES)
                 .store(self.max_entries, Ordering::Relaxed);
             self.atomic_u32(layout::OFF_ENTRY_COUNT)
-                .store(self.entry_count, Ordering::Relaxed);
+                .store(writer.entry_count, Ordering::Relaxed);
             self.atomic_u64(layout::OFF_INSTANCE_VERSION)
-                .store(self.instance_version, Ordering::Relaxed);
+                .store(writer.instance_version, Ordering::Relaxed);
             self.atomic_u64(layout::OFF_HEARTBEAT)
-                .store(self.heartbeat, Ordering::Relaxed);
+                .store(writer.heartbeat, Ordering::Relaxed);
             self.atomic_u64(layout::OFF_PREFILL_SEQ)
-                .store(self.role_seq[0], Ordering::Relaxed);
+                .store(writer.role_seq[0], Ordering::Relaxed);
             self.atomic_u64(layout::OFF_DECODE_SEQ)
-                .store(self.role_seq[1], Ordering::Relaxed);
+                .store(writer.role_seq[1], Ordering::Relaxed);
             self.atomic_u64(layout::OFF_HYBRID_SEQ)
-                .store(self.role_seq[2], Ordering::Relaxed);
-            self.store_sequence(self.sequence, Ordering::Release);
+                .store(writer.role_seq[2], Ordering::Relaxed);
+            self.store_sequence(writer.sequence, Ordering::Release);
             self.atomic_u32(layout::OFF_MAGIC)
                 .store(MAGIC, Ordering::Release);
         }
@@ -125,80 +133,71 @@ impl Segment {
         self.atomic_i64(layout::OFF_SEQUENCE).store(seq, ordering);
     }
 
-    fn begin_write(&mut self) {
+    fn begin_write(&self, writer: &mut WriterState) {
         // Move to an odd sequence (writer in progress), publish it before touching entries.
-        self.sequence = if self.sequence % 2 == 0 {
-            self.sequence + 1
+        writer.sequence = if writer.sequence % 2 == 0 {
+            writer.sequence + 1
         } else {
-            self.sequence + 2
+            writer.sequence + 2
         };
-        unsafe { self.store_sequence(self.sequence, Ordering::Release) };
+        unsafe { self.store_sequence(writer.sequence, Ordering::Release) };
         fence(Ordering::Release);
     }
 
-    fn end_write(&mut self) {
+    fn end_write(&self, writer: &mut WriterState) {
         // Publish all entry bytes before flipping the sequence back to even (stable).
         fence(Ordering::Release);
-        self.sequence = if self.sequence % 2 == 1 {
-            self.sequence + 1
+        writer.sequence = if writer.sequence % 2 == 1 {
+            writer.sequence + 1
         } else {
-            self.sequence + 2
+            writer.sequence + 2
         };
         unsafe {
             self.atomic_u32(layout::OFF_ENTRY_COUNT)
-                .store(self.entry_count, Ordering::Release);
+                .store(writer.entry_count, Ordering::Release);
             self.atomic_u64(layout::OFF_INSTANCE_VERSION)
-                .store(self.instance_version, Ordering::Release);
+                .store(writer.instance_version, Ordering::Release);
             self.atomic_u64(layout::OFF_PREFILL_SEQ)
-                .store(self.role_seq[0], Ordering::Release);
+                .store(writer.role_seq[0], Ordering::Release);
             self.atomic_u64(layout::OFF_DECODE_SEQ)
-                .store(self.role_seq[1], Ordering::Release);
+                .store(writer.role_seq[1], Ordering::Release);
             self.atomic_u64(layout::OFF_HYBRID_SEQ)
-                .store(self.role_seq[2], Ordering::Release);
-            self.store_sequence(self.sequence, Ordering::Release);
+                .store(writer.role_seq[2], Ordering::Release);
+            self.store_sequence(writer.sequence, Ordering::Release);
         }
     }
 
-    fn snapshot_begin(&mut self) {
-        self.pending.clear();
-        self.staging = true;
-    }
-
-    fn snapshot_commit(&mut self, entry_count: u32, bump_instance_version: bool) -> ShmStatus {
+    fn snapshot_commit(&self, entry_count: u32, bump_instance_version: bool) -> ShmStatus {
+        let mut writer = self.writer.lock().unwrap();
+        if !writer.staging {
+            return error::BAD_ARG;
+        }
         // Validate the complete plan before raising the seqlock or mutating even the first slot.
         // A failed publish leaves the previous membership, seqlock and all receipts intact.
-        if let Err(status) = self.validate_plan(entry_count) {
-            self.pending.clear();
-            self.staging = false;
+        if let Err(status) = self.validate_plan(&writer, entry_count) {
+            writer.pending.clear();
+            writer.staging = false;
             return status;
         }
-        self.begin_write();
-        for (index, member) in self.pending.iter().enumerate() {
+        self.begin_write(&mut writer);
+        for (index, member) in writer.pending.iter().enumerate() {
             self.slot(index as u32).publish(*member);
         }
-        for index in entry_count..self.entry_count {
+        for index in entry_count..writer.entry_count {
             self.slot(index).invalidate();
         }
-        self.entry_count = entry_count;
+        writer.entry_count = entry_count;
         if bump_instance_version {
-            self.instance_version = self.instance_version.wrapping_add(1);
+            writer.instance_version = writer.instance_version.wrapping_add(1);
         }
         // Membership snapshot: bump all role change counters so a role-scoped reader re-scans.
-        for s in self.role_seq.iter_mut() {
+        for s in writer.role_seq.iter_mut() {
             *s = s.wrapping_add(1);
         }
-        self.end_write();
-        self.pending.clear();
-        self.staging = false;
+        self.end_write(&mut writer);
+        writer.pending.clear();
+        writer.staging = false;
         error::OK
-    }
-
-    fn heartbeat(&mut self) {
-        self.heartbeat = self.heartbeat.wrapping_add(1);
-        unsafe {
-            self.atomic_u64(layout::OFF_HEARTBEAT)
-                .store(self.heartbeat, Ordering::Release);
-        }
     }
 
     fn slot(&self, index: u32) -> &Slot {
@@ -215,15 +214,18 @@ impl Segment {
         .min(self.max_entries)
     }
 
-    fn validate_plan(&self, count: u32) -> Result<(), ShmStatus> {
-        if count > self.max_entries || count as usize != self.pending.len() {
+    fn validate_plan(&self, writer: &WriterState, count: u32) -> Result<(), ShmStatus> {
+        if count > self.max_entries {
             return Err(error::NO_SPACE);
         }
-        let mut seen = std::collections::HashSet::with_capacity(self.pending.len());
-        let previous: std::collections::HashMap<_, _> = (0..self.entry_count)
+        if count as usize != writer.pending.len() {
+            return Err(error::BAD_ARG);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(writer.pending.len());
+        let previous: std::collections::HashMap<_, _> = (0..writer.entry_count)
             .filter_map(|i| self.slot(i).live_ids().map(|ids| (ids, i)))
             .collect();
-        for (i, &member) in self.pending.iter().enumerate() {
+        for (i, &member) in writer.pending.iter().enumerate() {
             if member.hole() {
                 continue;
             }
@@ -334,22 +336,8 @@ fn boxed_handle(seg: Segment) -> u64 {
 }
 
 /// # Safety
-/// `handle` must be a live handle from create/attach, not yet closed. Only for the single-writer
-/// membership path (snapshot begin/commit, heartbeat), which mutates cached scalar fields on
-/// `Segment` and must never run concurrently with another call on the same handle. CAS/load/
-/// write_entry/read_header only need `&self` and must use `seg()` instead: they run concurrently
-/// from multiple threads on the same handle, and `&mut Segment` per call would alias.
-unsafe fn seg_mut<'a>(handle: u64) -> Option<&'a mut Segment> {
-    if handle == 0 {
-        None
-    } else {
-        Some(&mut *(handle as *mut Segment))
-    }
-}
-
-/// # Safety
-/// `handle` must be a live handle from create/attach, not yet closed. Safe to call concurrently
-/// with other `seg()` calls on the same handle.
+/// `handle` must be a live handle from create/attach and must stay alive during the call.
+/// The writer lock protects process-local staging; mapped slot and header accesses use atomics.
 unsafe fn seg<'a>(handle: u64) -> Option<&'a Segment> {
     if handle == 0 {
         None
@@ -430,16 +418,10 @@ unsafe fn create_segment(name: *const c_char, max_entries: u32, out_handle: *mut
         base,
         size,
         max_entries,
-        entry_count: 0,
-        instance_version: 0,
-        heartbeat: 0,
-        role_seq: [0; 3],
-        sequence: 0,
         schema: SCHEMA_VERSION,
         name: cn,
         created: true,
-        staging: false,
-        pending: Vec::new(),
+        writer: Mutex::default(),
     };
     use std::io::Read;
     let mut epoch = [0u8; 16];
@@ -542,35 +524,27 @@ pub unsafe extern "C" fn mindie_wl_attach(name: *const c_char, out_handle: *mut 
         base,
         size,
         max_entries,
-        entry_count: (*(base.add(layout::OFF_ENTRY_COUNT) as *const AtomicU32))
-            .load(Ordering::Acquire),
-        instance_version: (*(base.add(layout::OFF_INSTANCE_VERSION) as *const AtomicU64))
-            .load(Ordering::Acquire),
-        heartbeat: (*(base.add(layout::OFF_HEARTBEAT) as *const AtomicU64)).load(Ordering::Acquire),
-        role_seq: [
-            (*(base.add(layout::OFF_PREFILL_SEQ) as *const AtomicU64)).load(Ordering::Acquire),
-            (*(base.add(layout::OFF_DECODE_SEQ) as *const AtomicU64)).load(Ordering::Acquire),
-            (*(base.add(layout::OFF_HYBRID_SEQ) as *const AtomicU64)).load(Ordering::Acquire),
-        ],
-        sequence: (*(base.add(layout::OFF_SEQUENCE) as *const AtomicI64)).load(Ordering::Acquire),
         schema,
         name: cn,
         created: false,
-        staging: false,
-        pending: Vec::new(),
+        writer: Mutex::new(WriterState {
+            heartbeat: word(layout::OFF_HEARTBEAT),
+            ..WriterState::default()
+        }),
     };
     *out_handle = boxed_handle(seg);
     error::OK
 }
 
 /// Immutable random identity of this mapping, even if its POSIX name is reused.
+/// `high != 0` selects the high half.
 ///
 /// # Safety
 /// `handle` must be a live handle from create/attach.
 #[no_mangle]
-pub unsafe extern "C" fn mindie_wl_epoch(handle: u64, high: bool) -> u64 {
+pub unsafe extern "C" fn mindie_wl_epoch(handle: u64, high: c_int) -> u64 {
     seg(handle).map_or(0, |s| {
-        s.atomic_u64(layout::OFF_EPOCH + 8 * high as usize)
+        s.atomic_u64(layout::OFF_EPOCH + 8 * usize::from(high != 0))
             .load(Ordering::Acquire)
     })
 }
@@ -578,7 +552,7 @@ pub unsafe extern "C" fn mindie_wl_epoch(handle: u64, high: bool) -> u64 {
 /// Close a handle. `unlink != 0` also removes the shm object (only the creator should unlink).
 ///
 /// # Safety
-/// `handle` must be a live handle from create/attach; it must not be used afterwards.
+/// `handle` must be live and have no in-flight calls. It must not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn mindie_wl_close(handle: u64, unlink: c_int) -> ShmStatus {
     if handle == 0 {
@@ -592,16 +566,18 @@ pub unsafe extern "C" fn mindie_wl_close(handle: u64, unlink: c_int) -> ShmStatu
     error::OK
 }
 
+/// Start a snapshot. The owner serializes complete begin/write/commit transactions.
+///
 /// # Safety
 /// `handle` must be a live handle from create/attach.
 #[no_mangle]
 pub unsafe extern "C" fn mindie_wl_snapshot_begin(handle: u64) -> ShmStatus {
-    match seg_mut(handle) {
+    match seg(handle) {
+        Some(seg) if !seg.created => error::BAD_ARG,
         Some(seg) => {
-            if !seg.created {
-                return error::BAD_ARG;
-            }
-            seg.snapshot_begin();
+            let mut writer = seg.writer.lock().unwrap();
+            writer.pending.clear();
+            writer.staging = true;
             error::OK
         }
         None => error::NOT_ATTACHED,
@@ -616,8 +592,8 @@ pub unsafe extern "C" fn mindie_wl_snapshot_commit(
     entry_count: u32,
     bump_instance_version: c_int,
 ) -> ShmStatus {
-    match seg_mut(handle) {
-        Some(seg) if !seg.created || !seg.staging => error::BAD_ARG,
+    match seg(handle) {
+        Some(seg) if !seg.created => error::BAD_ARG,
         Some(seg) => seg.snapshot_commit(entry_count, bump_instance_version != 0),
         None => error::NOT_ATTACHED,
     }
@@ -627,9 +603,12 @@ pub unsafe extern "C" fn mindie_wl_snapshot_commit(
 /// `handle` must be a live handle from create/attach.
 #[no_mangle]
 pub unsafe extern "C" fn mindie_wl_heartbeat(handle: u64) -> ShmStatus {
-    match seg_mut(handle) {
+    match seg(handle) {
         Some(seg) => {
-            seg.heartbeat();
+            let mut writer = seg.writer.lock().unwrap();
+            writer.heartbeat = writer.heartbeat.wrapping_add(1);
+            seg.atomic_u64(layout::OFF_HEARTBEAT)
+                .store(writer.heartbeat, Ordering::Release);
             error::OK
         }
         None => error::NOT_ATTACHED,
@@ -698,18 +677,22 @@ pub unsafe extern "C" fn mindie_wl_snapshot_write_entry_v4(
     flags: u8,
     active_tokens: f64,
 ) -> ShmStatus {
-    let Some(seg) = seg_mut(handle) else {
+    let Some(seg) = seg(handle) else {
         return error::NOT_ATTACHED;
     };
-    if !seg.created || !seg.staging || seg.pending.len() != slot as usize {
+    if !seg.created {
+        return error::BAD_ARG;
+    }
+    let mut writer = seg.writer.lock().unwrap();
+    if !writer.staging || writer.pending.len() != slot as usize {
         return error::BAD_ARG;
     }
     if slot >= seg.max_entries {
-        seg.pending.clear();
-        seg.staging = false;
+        writer.pending.clear();
+        writer.staging = false;
         return error::NO_SPACE;
     }
-    seg.pending.push(Member {
+    writer.pending.push(Member {
         iid: instance_id,
         eid: endpoint_id,
         role,
@@ -861,8 +844,8 @@ pub unsafe extern "C" fn mindie_wl_load_entry_v7(
     let Some(s) = seg(handle) else {
         return error::NOT_ATTACHED;
     };
-    if slot >= s.max_entries {
-        return error::NO_SPACE;
+    if slot >= s.current_entry_count() {
+        return error::SLOT_INVALID;
     }
     if out.is_null() {
         return error::BAD_ARG;
@@ -953,13 +936,15 @@ mod tests {
         unsafe {
             let mut h: u64 = 0;
             assert_eq!(mindie_wl_create_v7(cn.as_ptr(), 4, &mut h), error::OK);
-            let s = seg_mut(h).unwrap();
-            s.begin_write();
+            let s = seg(h).unwrap();
+            let mut writer = s.writer.lock().unwrap();
+            s.begin_write(&mut writer);
             let seq = s.atomic_i64(layout::OFF_SEQUENCE).load(Ordering::Acquire);
             assert_eq!(seq % 2, 1, "sequence must be odd mid-write");
-            s.end_write();
+            s.end_write(&mut writer);
             let seq2 = s.atomic_i64(layout::OFF_SEQUENCE).load(Ordering::Acquire);
             assert_eq!(seq2 % 2, 0, "sequence must be even after end_write");
+            drop(writer);
             assert_eq!(mindie_wl_close(h, 1), error::OK);
         }
     }
@@ -1241,9 +1226,10 @@ mod tests {
     }
 
     #[test]
-    fn multithread_cas_add_conserves_total() {
-        // R1 core: N threads each add 1.0 M times with a CAS-expected retry loop; the final value
-        // must equal N*M exactly (no lost updates), proving serialized multi-writer accounting.
+    fn concurrent_snapshot_and_cas_on_same_handle_conserve_total() {
+        use std::sync::{Arc, Barrier};
+
+        // Publishing the unchanged slot must preserve concurrent allocations on the same handle.
         unsafe {
             let cn = CString::new(unique_name("conserve")).unwrap();
             let mut h: u64 = 0;
@@ -1257,23 +1243,30 @@ mod tests {
 
             let n_threads = 8usize;
             let per_thread = 2000usize;
-            let handle_val = h;
+            let start = Arc::new(Barrier::new(n_threads + 1));
             let mut joins = Vec::new();
             for _ in 0..n_threads {
-                let hv = handle_val;
+                let start = Arc::clone(&start);
                 joins.push(std::thread::spawn(move || {
+                    start.wait();
                     for _ in 0..per_thread {
                         loop {
                             let mut actual = 0.0f64;
-                            let mut row = LoadedEntry::default();
-                            assert_eq!(mindie_wl_load_entry_v7(hv, 0, &mut row), error::OK);
+                            let mut row = ScoreEntry::default();
+                            let mut count = 0;
+                            assert_eq!(
+                                mindie_wl_load_scores_v7(h, &mut row, 1, &mut count),
+                                error::OK
+                            );
+                            assert_eq!(count, 1);
+                            assert_eq!(row.flags, layout::FLAG_VALID);
                             let status = mindie_wl_cas_add_v7(
-                                hv,
+                                h,
                                 0,
                                 1,
                                 10,
-                                row.score.slot_tag,
-                                row.score.active_tokens,
+                                row.slot_tag,
+                                row.active_tokens,
                                 1.0,
                                 -1,
                                 &mut actual,
@@ -1281,10 +1274,19 @@ mod tests {
                             if status == error::OK {
                                 break;
                             }
-                            // Changed: retry with the fresh value.
+                            assert_eq!(status, error::CHANGED);
                         }
                     }
                 }));
+            }
+            start.wait();
+            for _ in 0..1_000 {
+                assert_eq!(mindie_wl_snapshot_begin(h), error::OK);
+                assert_eq!(
+                    mindie_wl_snapshot_write_entry_v4(h, 0, 1, 10, layout::ROLE_PREFILL, 0, 0, 0.0),
+                    error::OK
+                );
+                assert_eq!(mindie_wl_snapshot_commit(h, 1, 1), error::OK);
             }
             for j in joins {
                 j.join().unwrap();
@@ -1292,6 +1294,7 @@ mod tests {
             let mut row = LoadedEntry::default();
             assert_eq!(mindie_wl_load_entry_v7(h, 0, &mut row), error::OK);
             assert_eq!(row.score.active_tokens, (n_threads * per_thread) as f64);
+            assert_eq!(row.total_requests, (n_threads * per_thread) as u64);
             assert_eq!(mindie_wl_close(h, 1), error::OK);
         }
     }
