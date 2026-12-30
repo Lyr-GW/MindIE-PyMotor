@@ -80,7 +80,7 @@
                 },
                 "use_layerwise": true,
                 "transfer_backend": "memfabric",
-                "memfabric_transfer_protocol": "device_rdma"
+                "memfabric_transfer_protocol": "sdma"
               }
             },
             {
@@ -156,7 +156,7 @@
                 },
                 "use_layerwise": true,
                 "transfer_backend": "memfabric",
-                "memfabric_transfer_protocol": "device_rdma"
+                "memfabric_transfer_protocol": "sdma"
               }
             },
             {
